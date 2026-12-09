@@ -806,6 +806,91 @@ export const appRouter = router({
       }),
   }),
 
+  wholesaleOrders: router({
+    catalogue: publicProcedure.query(() => db.getWholesaleCatalogueProducts()),
+
+    create: publicProcedure
+      .input(z.object({
+        shopName: z.string().trim().max(255).optional(),
+        customerName: z.string().trim().min(2).max(255),
+        customerPhone: z.string().trim().regex(/^[0-9+\-\s()]{8,20}$/, "Enter a valid mobile number"),
+        shippingAddress: z.string().trim().min(10).max(2000),
+        items: z.array(z.object({
+          productId: z.number().int().positive(),
+          quantity: z.number().int().positive(),
+        })).min(1),
+      }))
+      .mutation(async ({ input }) => {
+        let totalAmount = 0;
+        const orderItemsData: Array<{
+          productId: number;
+          quantity: number;
+          unitPrice: string;
+          totalPrice: string;
+          purchaseCost?: string;
+        }> = [];
+
+        for (const line of input.items) {
+          const product = await db.getProductById(line.productId);
+          const inventory = await db.getInventoryByProductId(line.productId);
+          const wholesalePrice = Number(product?.wholesalePrice);
+          const minimumQuantity = product?.wholesaleMinQty || 1;
+
+          if (!product || !product.isActive || !Number.isFinite(wholesalePrice) || wholesalePrice <= 0) {
+            throw new TRPCError({ code: "BAD_REQUEST", message: "One selected product is no longer available at wholesale price." });
+          }
+          if (line.quantity < minimumQuantity) {
+            throw new TRPCError({ code: "BAD_REQUEST", message: `${product.name} minimum order is ${minimumQuantity}.` });
+          }
+          if ((inventory?.quantityInStock || 0) < line.quantity) {
+            throw new TRPCError({ code: "BAD_REQUEST", message: `${product.name} does not have enough stock right now.` });
+          }
+
+          const lineTotal = wholesalePrice * line.quantity;
+          totalAmount += lineTotal;
+          orderItemsData.push({
+            productId: product.id,
+            quantity: line.quantity,
+            unitPrice: String(wholesalePrice),
+            totalPrice: String(lineTotal),
+            purchaseCost: product.purchaseCost !== null && product.purchaseCost !== undefined
+              ? String(Number(product.purchaseCost))
+              : undefined,
+          });
+        }
+
+        const customer = await db.getOrCreateWholesaleCustomer({
+          name: input.customerName,
+          phone: input.customerPhone,
+          shopName: input.shopName,
+          shippingAddress: input.shippingAddress,
+        });
+        const orderNumber = `WHL-${Date.now()}`;
+        const orderId = await db.createOrder({
+          orderNumber,
+          userId: customer.id,
+          shopName: input.shopName || null,
+          customerName: input.customerName,
+          customerPhone: input.customerPhone,
+          totalAmount: String(totalAmount),
+          gstAmount: "0",
+          shippingCost: "0",
+          shippingAddress: input.shippingAddress,
+          shippingMethod: "wholesale_customer_catalogue",
+          paymentMethod: "credit",
+          paymentStatus: "pending",
+          orderStatus: "pending",
+          notes: "Customer wholesale order from catalogue",
+        });
+
+        if (!orderId) {
+          throw new TRPCError({ code: "INTERNAL_SERVER_ERROR", message: "Order could not be saved. Please try again." });
+        }
+        await db.addOrderItems(orderId, orderItemsData);
+        return { success: true, orderId, orderNumber, totalAmount };
+      }),
+  }),
+
   salesmanShops: router({
     list: salesmanProcedure.query(() => db.getSalesmanShops()),
     save: salesmanProcedure
