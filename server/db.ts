@@ -239,23 +239,31 @@ export async function getAllProductsAdmin(limit = 100, offset = 0) {
  * list is meant for wholesale buyers rather than regular website shoppers.
  */
 export async function getWholesaleCatalogueProducts() {
-  const [allProducts, allCategories] = await Promise.all([
+  const [allProducts, allCategories, allInventory] = await Promise.all([
     getAllProductsAdmin(1000, 0),
     getAllCategories(),
+    getAllInventory(),
   ]);
   const categoryNames = new Map(allCategories.map(category => [category.id, category.name]));
+  const stockByProductId = new Map(allInventory.map(item => [item.productId, item.quantityInStock]));
 
   return allProducts
     .filter(product => product.wholesalePrice !== null && Number(product.wholesalePrice) > 0)
-    .map(product => ({
-      id: product.id,
-      name: product.name,
-      imageUrl: product.imageUrl,
-      wholesalePrice: product.wholesalePrice,
-      wholesaleMinQty: product.wholesaleMinQty || 1,
-      categoryId: product.categoryId,
-      categoryName: categoryNames.get(product.categoryId) || "General",
-    }));
+    .map(product => {
+      const minimumQuantity = product.wholesaleMinQty || 1;
+      return {
+        id: product.id,
+        name: product.name,
+        imageUrl: product.imageUrl,
+        wholesalePrice: product.wholesalePrice,
+        wholesaleMinQty: minimumQuantity,
+        categoryId: product.categoryId,
+        categoryName: categoryNames.get(product.categoryId) || "General",
+        // We do not show stock count to customers, but an unavailable product
+        // must be visibly marked and cannot be added to their order.
+        inStock: Number(stockByProductId.get(product.id) || 0) >= minimumQuantity,
+      };
+    });
 }
 
 /**
