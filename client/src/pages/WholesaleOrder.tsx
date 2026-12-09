@@ -85,7 +85,7 @@ export default function WholesaleOrder() {
       if (error.message.includes("customerName")) {
         return toast.error("Apna naam likhiye.");
       }
-      toast.error(error.message),
+      toast.error(error.message);
     },
   });
 
