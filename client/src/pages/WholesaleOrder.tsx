@@ -18,6 +18,8 @@ export default function WholesaleOrder() {
   const [selectedCategoryId, setSelectedCategoryId] = useState<number | null>(null);
   const [cart, setCart] = useState<CartLine[]>([]);
   const [cartOpen, setCartOpen] = useState(false);
+  const [previewProduct, setPreviewProduct] = useState<{ name: string; images: string[] } | null>(null);
+  const [previewImageIndex, setPreviewImageIndex] = useState(0);
   const [successOrder, setSuccessOrder] = useState<{ orderNumber: string; totalAmount: number } | null>(null);
   const [customer, setCustomer] = useState({
     shopName: "",
@@ -56,9 +58,13 @@ export default function WholesaleOrder() {
     0,
   );
   const itemCount = cart.reduce((sum, line) => sum + line.quantity, 0);
-  const hasOutOfStockItem = cartLines.some(line => !line.product.inStock);
+  const hasUnavailableItem = cartLines.some(line =>
+    !line.product.inStock || line.quantity > line.product.availableQuantity,
+  );
 
-  const setQuantity = (productId: number, quantity: number) => {
+  const setQuantity = (productId: number, requestedQuantity: number) => {
+    const product = (catalogue.data || []).find(item => item.id === productId);
+    const quantity = Math.min(requestedQuantity, product?.availableQuantity || 0);
     setCart(current => quantity <= 0
       ? current.filter(line => line.productId !== productId)
       : current.some(line => line.productId === productId)
@@ -91,7 +97,7 @@ export default function WholesaleOrder() {
 
   const submitOrder = () => {
     if (!cart.length) return toast.error("Pehle product cart mein add karein.");
-    if (hasOutOfStockItem) return toast.error("Out of stock product ko cart se hata dijiye.");
+    if (hasUnavailableItem) return toast.error("Out of stock product ko cart se hata dijiye.");
     if (customer.customerName.trim().length < 2) return toast.error("Apna naam likhiye.");
     if (customer.customerPhone.replace(/\D/g, "").length < 10) return toast.error("Sahi 10 digit mobile number likhiye.");
     if (customer.shippingAddress.trim().length < 10) {
@@ -157,8 +163,18 @@ export default function WholesaleOrder() {
                   <Card key={product.id} className="overflow-hidden border-slate-200">
                     <CardContent className="p-0">
                       <div className="aspect-square bg-white p-3">
-                        {product.imageUrl ? (
-                          <img src={product.imageUrl} alt={product.name} className="h-full w-full object-contain" />
+                        {product.images.length > 0 ? (
+                          <button
+                            type="button"
+                            className="h-full w-full"
+                            onClick={() => {
+                              setPreviewProduct({ name: product.name, images: product.images });
+                              setPreviewImageIndex(0);
+                            }}
+                            aria-label={`${product.name} ki saari photos dekhein`}
+                          >
+                            <img src={product.images[0]} alt={product.name} className="h-full w-full object-contain" />
+                          </button>
                         ) : (
                           <div className="grid h-full place-items-center text-sm text-slate-400">Photo coming soon</div>
                         )}
@@ -175,7 +191,7 @@ export default function WholesaleOrder() {
                             size="icon"
                             variant="outline"
                             disabled={quantity === 0}
-                            onClick={() => setQuantity(product.id, quantity - 1)}
+                            onClick={() => setQuantity(product.id, quantity <= Number(product.wholesaleMinQty || 1) ? 0 : quantity - 1)}
                             aria-label={`${product.name} ki quantity kam karein`}
                           >
                             <Minus className="h-4 w-4" />
@@ -184,7 +200,7 @@ export default function WholesaleOrder() {
                           <Button
                             type="button"
                             size="icon"
-                            disabled={!product.inStock}
+                            disabled={!product.inStock || quantity >= product.availableQuantity}
                             onClick={() => setQuantity(product.id, quantity ? quantity + 1 : Number(product.wholesaleMinQty || 1))}
                             aria-label={`${product.name} cart mein add karein`}
                           >
@@ -240,7 +256,7 @@ export default function WholesaleOrder() {
                     <span>Total</span><span>{rupees(total)}</span>
                   </div>
                 )}
-                {hasOutOfStockItem && (
+                {hasUnavailableItem && (
                   <p className="rounded-md bg-red-50 p-3 text-sm font-medium text-red-700">
                     Out of stock product ko minus button se cart se hata dijiye.
                   </p>
@@ -269,12 +285,51 @@ export default function WholesaleOrder() {
               <Button
                 type="button"
                 className="min-h-12 w-full text-base"
-                disabled={createOrder.isPending || !cartLines.length || hasOutOfStockItem || !customer.customerName || !customer.customerPhone || !customer.shippingAddress}
+                disabled={createOrder.isPending || !cartLines.length || hasUnavailableItem || !customer.customerName || !customer.customerPhone || !customer.shippingAddress}
                 onClick={submitOrder}
               >
                 {createOrder.isPending ? "Order submit ho raha hai..." : "Order Submit Karein"}
               </Button>
               <p className="text-center text-xs text-slate-500">Order submit hone ke baad Patel Electricals aapse confirm karega.</p>
+            </div>
+          )}
+        </DialogContent>
+      </Dialog>
+
+      <Dialog open={Boolean(previewProduct)} onOpenChange={open => {
+        if (!open) {
+          setPreviewProduct(null);
+          setPreviewImageIndex(0);
+        }
+      }}>
+        <DialogContent className="max-h-[92vh] overflow-y-auto sm:max-w-2xl">
+          <DialogHeader>
+            <DialogTitle>{previewProduct?.name}</DialogTitle>
+          </DialogHeader>
+          {previewProduct && (
+            <div className="space-y-3">
+              <div className="flex min-h-72 items-center justify-center rounded-lg bg-white p-3">
+                <img
+                  src={previewProduct.images[previewImageIndex]}
+                  alt={`${previewProduct.name} photo ${previewImageIndex + 1}`}
+                  className="max-h-[58vh] w-full object-contain"
+                />
+              </div>
+              {previewProduct.images.length > 1 && (
+                <div className="grid grid-cols-4 gap-2 sm:grid-cols-6">
+                  {previewProduct.images.map((imageUrl, index) => (
+                    <button
+                      key={`${imageUrl}-${index}`}
+                      type="button"
+                      onClick={() => setPreviewImageIndex(index)}
+                      className={`aspect-square overflow-hidden rounded-md border-2 bg-white p-1 ${index === previewImageIndex ? "border-blue-600" : "border-transparent"}`}
+                      aria-label={`${previewProduct.name} photo ${index + 1}`}
+                    >
+                      <img src={imageUrl} alt="" className="h-full w-full object-contain" />
+                    </button>
+                  ))}
+                </div>
+              )}
             </div>
           )}
         </DialogContent>
