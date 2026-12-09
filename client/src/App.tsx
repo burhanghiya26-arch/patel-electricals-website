@@ -37,6 +37,7 @@ import AdminSalesmen from "./pages/AdminSalesmen";
 import ProfitDashboard from "./pages/ProfitDashboard";
 import CounterBilling from "./pages/CounterBilling";
 import PrivacyPolicy from "./pages/PrivacyPolicy";
+import WholesaleOrder from "./pages/WholesaleOrder";
 
 function Router() {
   return (
@@ -57,6 +58,7 @@ function Router() {
       <Route path="/customer/orders/:id" component={CustomerOrderDetails} />
       <Route path="/delivery" component={DeliveryPortal} />
       <Route path="/salesman" component={SalesmanOrderBooking} />
+      <Route path="/wholesale" component={WholesaleOrder} />
       <Route path="/admin/login" component={AdminLogin} />
       <Route path="/admin" component={AdminDashboard} />
       <Route path="/admin/products" component={AdminProducts} />
