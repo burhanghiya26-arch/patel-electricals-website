@@ -56,6 +56,7 @@ export default function WholesaleOrder() {
     0,
   );
   const itemCount = cart.reduce((sum, line) => sum + line.quantity, 0);
+  const hasOutOfStockItem = cartLines.some(line => !line.product.inStock);
 
   const setQuantity = (productId: number, quantity: number) => {
     setCart(current => quantity <= 0
@@ -72,11 +73,30 @@ export default function WholesaleOrder() {
       setCart([]);
       setCustomer({ shopName: "", customerName: "", customerPhone: "", shippingAddress: "" });
     },
-    onError: error => toast.error(error.message),
+    onError: error => {
+      // This should only happen if details or stock changed after the page
+      // loaded. Normal form checks below prevent Zod's technical text.
+      if (error.message.includes("shippingAddress")) {
+        return toast.error("Pura delivery address likhiye.");
+      }
+      if (error.message.includes("customerPhone")) {
+        return toast.error("Sahi 10 digit mobile number likhiye.");
+      }
+      if (error.message.includes("customerName")) {
+        return toast.error("Apna naam likhiye.");
+      }
+      toast.error(error.message),
+    },
   });
 
   const submitOrder = () => {
-    if (!cart.length) return toast.error("Please add a product first.");
+    if (!cart.length) return toast.error("Pehle product cart mein add karein.");
+    if (hasOutOfStockItem) return toast.error("Out of stock product ko cart se hata dijiye.");
+    if (customer.customerName.trim().length < 2) return toast.error("Apna naam likhiye.");
+    if (customer.customerPhone.replace(/\D/g, "").length < 10) return toast.error("Sahi 10 digit mobile number likhiye.");
+    if (customer.shippingAddress.trim().length < 10) {
+      return toast.error("Pura delivery address likhiye — shop/ghar, area aur city ke saath.");
+    }
     createOrder.mutate({ ...customer, items: cart });
   };
 
@@ -146,6 +166,9 @@ export default function WholesaleOrder() {
                       <div className="border-t p-3">
                         <p className="min-h-10 text-sm font-medium leading-5 text-slate-900">{product.name}</p>
                         <p className="mt-1 text-base font-bold text-green-700">{rupees(Number(product.wholesalePrice))}</p>
+                        {!product.inStock && (
+                          <p className="mt-1 text-xs font-semibold text-red-600">Out of stock</p>
+                        )}
                         <div className="mt-3 flex items-center justify-between gap-2">
                           <Button
                             type="button"
@@ -161,6 +184,7 @@ export default function WholesaleOrder() {
                           <Button
                             type="button"
                             size="icon"
+                            disabled={!product.inStock}
                             onClick={() => setQuantity(product.id, quantity ? quantity + 1 : Number(product.wholesaleMinQty || 1))}
                             aria-label={`${product.name} cart mein add karein`}
                           >
@@ -204,7 +228,10 @@ export default function WholesaleOrder() {
                 {!cartLines.length && <p className="rounded-md bg-slate-100 p-3 text-sm text-slate-600">Aapka cart abhi khaali hai.</p>}
                 {cartLines.map(line => (
                   <div key={line.productId} className="flex items-center justify-between gap-3 border-b pb-3 text-sm">
-                    <span className="min-w-0 flex-1 font-medium text-slate-800">{line.product.name} × {line.quantity}</span>
+                    <span className="min-w-0 flex-1 font-medium text-slate-800">
+                      {line.product.name} × {line.quantity}
+                      {!line.product.inStock && <span className="ml-2 text-xs text-red-600">Out of stock</span>}
+                    </span>
                     <span className="font-semibold">{rupees(Number(line.product.wholesalePrice) * line.quantity)}</span>
                   </div>
                 ))}
@@ -212,6 +239,11 @@ export default function WholesaleOrder() {
                   <div className="flex items-center justify-between text-lg font-bold">
                     <span>Total</span><span>{rupees(total)}</span>
                   </div>
+                )}
+                {hasOutOfStockItem && (
+                  <p className="rounded-md bg-red-50 p-3 text-sm font-medium text-red-700">
+                    Out of stock product ko minus button se cart se hata dijiye.
+                  </p>
                 )}
               </div>
 
@@ -237,7 +269,7 @@ export default function WholesaleOrder() {
               <Button
                 type="button"
                 className="min-h-12 w-full text-base"
-                disabled={createOrder.isPending || !cartLines.length || !customer.customerName || !customer.customerPhone || !customer.shippingAddress}
+                disabled={createOrder.isPending || !cartLines.length || hasOutOfStockItem || !customer.customerName || !customer.customerPhone || !customer.shippingAddress}
                 onClick={submitOrder}
               >
                 {createOrder.isPending ? "Order submit ho raha hai..." : "Order Submit Karein"}
