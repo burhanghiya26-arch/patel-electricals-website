@@ -238,6 +238,22 @@ export async function getAllProductsAdmin(limit = 100, offset = 0) {
  * a wholesale price. It also includes wholesale-only products, because this
  * list is meant for wholesale buyers rather than regular website shoppers.
  */
+function getCatalogueImageUrls(imageUrl: string | null, productImages: unknown): string[] {
+  let uploadedImages: unknown = productImages;
+  if (typeof productImages === "string") {
+    try {
+      uploadedImages = JSON.parse(productImages);
+    } catch {
+      uploadedImages = [];
+    }
+  }
+
+  const extraImages = Array.isArray(uploadedImages)
+    ? uploadedImages.filter((url): url is string => typeof url === "string" && url.trim().length > 0)
+    : [];
+  return Array.from(new Set([imageUrl, ...extraImages].filter((url): url is string => Boolean(url && url.trim()))));
+}
+
 export async function getWholesaleCatalogueProducts() {
   const [allProducts, allCategories, allInventory] = await Promise.all([
     getAllProductsAdmin(1000, 0),
@@ -255,12 +271,14 @@ export async function getWholesaleCatalogueProducts() {
         id: product.id,
         name: product.name,
         imageUrl: product.imageUrl,
+        images: getCatalogueImageUrls(product.imageUrl, product.productImages),
         wholesalePrice: product.wholesalePrice,
         wholesaleMinQty: minimumQuantity,
         categoryId: product.categoryId,
         categoryName: categoryNames.get(product.categoryId) || "General",
         // We do not show stock count to customers, but an unavailable product
         // must be visibly marked and cannot be added to their order.
+        availableQuantity: Math.max(0, Number(stockByProductId.get(product.id) || 0)),
         inStock: Number(stockByProductId.get(product.id) || 0) >= minimumQuantity,
       };
     });
