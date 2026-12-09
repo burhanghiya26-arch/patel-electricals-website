@@ -233,6 +233,84 @@ export async function getAllProductsAdmin(limit = 100, offset = 0) {
   }
 }
 
+/**
+ * The public wholesale catalogue deliberately exposes only products that have
+ * a wholesale price. It also includes wholesale-only products, because this
+ * list is meant for wholesale buyers rather than regular website shoppers.
+ */
+export async function getWholesaleCatalogueProducts() {
+  const [allProducts, allCategories] = await Promise.all([
+    getAllProductsAdmin(1000, 0),
+    getAllCategories(),
+  ]);
+  const categoryNames = new Map(allCategories.map(category => [category.id, category.name]));
+
+  return allProducts
+    .filter(product => product.wholesalePrice !== null && Number(product.wholesalePrice) > 0)
+    .map(product => ({
+      id: product.id,
+      name: product.name,
+      imageUrl: product.imageUrl,
+      wholesalePrice: product.wholesalePrice,
+      wholesaleMinQty: product.wholesaleMinQty || 1,
+      categoryId: product.categoryId,
+      categoryName: categoryNames.get(product.categoryId) || "General",
+    }));
+}
+
+/**
+ * A wholesale buyer may place an order without creating a website login.  We
+ * still create or reuse a normal customer row so the existing Orders/Admin
+ * screens can safely display and manage that order.
+ */
+export async function getOrCreateWholesaleCustomer(input: {
+  name: string;
+  phone: string;
+  shopName?: string;
+  shippingAddress: string;
+}) {
+  const database = await getDb();
+  if (!database) throw new Error("Database not available");
+
+  const phoneKey = input.phone.replace(/\D/g, "").slice(-15);
+  if (phoneKey.length < 8) throw new Error("A valid mobile number is required");
+
+  const openId = `wholesale_${phoneKey}`;
+  let customer = await getUserByOpenId(openId);
+
+  if (customer) {
+    await database.update(users).set({
+      name: input.name,
+      businessName: input.shopName || null,
+      businessPhone: input.phone,
+      businessAddress: input.shippingAddress,
+      lastSignedIn: new Date(),
+      updatedAt: new Date(),
+    } as any).where(eq(users.id, customer.id));
+    customer = await getUserByOpenId(openId);
+  } else {
+    try {
+      await database.insert(users).values({
+        openId,
+        name: input.name,
+        businessName: input.shopName || null,
+        businessPhone: input.phone,
+        businessAddress: input.shippingAddress,
+        loginMethod: "wholesale_order",
+        role: "user",
+        lastSignedIn: new Date(),
+      } as any);
+    } catch (error: any) {
+      // Two submits with the same number can race. The row is safe to reuse.
+      if (error?.code !== "ER_DUP_ENTRY" && error?.errno !== 1062) throw error;
+    }
+    customer = await getUserByOpenId(openId);
+  }
+
+  if (!customer) throw new Error("Wholesale customer could not be saved");
+  return customer;
+}
+
 export async function createProduct(data: any) {
   const db = await getDb();
   if (!db) return undefined;
