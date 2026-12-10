@@ -7,28 +7,51 @@ export type WholesaleCatalogueItem = {
   images?: string[];
 };
 
-type CatalogueImage = { bytes: Uint8Array; format: "PNG" | "JPEG" } | null;
+type CatalogueImageFormat = "PNG" | "JPEG" | "WEBP";
+type CatalogueImage = { bytes: Uint8Array; format: CatalogueImageFormat } | null;
+
+function detectCatalogueImageFormat(bytes: Uint8Array, contentType: string, url: string): CatalogueImageFormat | null {
+  // Use the actual image bytes first. Some old product uploads have a generic
+  // content-type even though the file itself is a valid image.
+  const isPng = bytes.length >= 8
+    && bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47;
+  if (isPng) return "PNG";
+
+  const isJpeg = bytes.length >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff;
+  if (isJpeg) return "JPEG";
+
+  const isWebp = bytes.length >= 12
+    && bytes[0] === 0x52 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x46
+    && bytes[8] === 0x57 && bytes[9] === 0x45 && bytes[10] === 0x42 && bytes[11] === 0x50;
+  if (isWebp) return "WEBP";
+
+  const type = contentType.toLowerCase();
+  const path = url.toLowerCase();
+  if (type.includes("png") || path.includes(".png")) return "PNG";
+  if (type.includes("webp") || path.includes(".webp")) return "WEBP";
+  if (type.includes("jpeg") || type.includes("jpg") || path.includes(".jpg") || path.includes(".jpeg")) return "JPEG";
+  return null;
+}
 
 async function loadCatalogueImage(url: string): Promise<CatalogueImage> {
   if (!/^https?:\/\//i.test(url) && !url.startsWith("data:image/")) return null;
 
-  try {
-    const response = await fetch(url, { signal: AbortSignal.timeout(8000) });
-    if (!response.ok) return null;
+  // Retry once because a catalogue requests many product photos together and
+  // a temporary object-storage timeout should not leave a blank photo card.
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    try {
+      const response = await fetch(url, { signal: AbortSignal.timeout(20000) });
+      if (!response.ok) continue;
 
-    const contentType = (response.headers.get("content-type") || "").toLowerCase();
-    const lowerUrl = url.toLowerCase();
-    const format = contentType.includes("png") || lowerUrl.includes(".png")
-      ? "PNG"
-      : contentType.includes("jpeg") || contentType.includes("jpg") || lowerUrl.includes(".jpg") || lowerUrl.includes(".jpeg")
-        ? "JPEG"
-        : null;
-    if (!format) return null;
-
-    return { bytes: new Uint8Array(await response.arrayBuffer()), format };
-  } catch {
-    return null;
+      const bytes = new Uint8Array(await response.arrayBuffer());
+      const format = detectCatalogueImageFormat(bytes, response.headers.get("content-type") || "", url);
+      if (format) return { bytes, format };
+      return null;
+    } catch {
+      // Try the same image once more before showing the no-photo placeholder.
+    }
   }
+  return null;
 }
 
 function formatMoney(value: string | number) {
