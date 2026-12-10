@@ -9,6 +9,7 @@ import { storagePut } from "./storage";
 import { nanoid } from "nanoid";
 import { sendOrderTrackingWhatsApp, sendWhatsAppInvoice } from "./_core/whatsappNotification";
 import { generateInvoicePDF } from "./_core/invoiceGenerator";
+import { generateWholesaleCataloguePDF } from "./_core/wholesaleCatalogueGenerator";
 import { generateShippingLabel } from "./_core/shippingLabelGenerator";
 import { getShiprocketShippingQuote } from "./_core/shiprocket";
 import {
@@ -888,6 +889,42 @@ export const appRouter = router({
         }
         await db.addOrderItems(orderId, orderItemsData);
         return { success: true, orderId, orderNumber, totalAmount };
+      }),
+  }),
+
+  wholesaleCatalogue: router({
+    products: adminProcedure.query(async () => {
+      const products = await db.getWholesaleCatalogueProducts();
+      // Catalogue never shows unavailable products to the customer.
+      return products.filter(product => product.inStock);
+    }),
+
+    generate: adminProcedure
+      .input(z.object({ categoryId: z.number().int().positive().nullable().default(null) }))
+      .mutation(async ({ input }) => {
+        const allProducts = await db.getWholesaleCatalogueProducts();
+        const products = allProducts.filter(product =>
+          product.inStock && (input.categoryId === null || product.categoryId === input.categoryId),
+        );
+        if (!products.length) {
+          throw new TRPCError({ code: "BAD_REQUEST", message: "Is category mein in-stock wholesale products nahi mile." });
+        }
+
+        const selectedCategory = input.categoryId === null
+          ? "All Wholesale Products"
+          : products[0]?.categoryName || "Wholesale Products";
+        const pdf = await generateWholesaleCataloguePDF({ title: selectedCategory, products });
+        const safeTitle = selectedCategory.replace(/[^a-z0-9]+/gi, "-").replace(/^-|-$/g, "") || "All-Products";
+        const fileName = `Patel-Electricals-Wholesale-Catalogue-${safeTitle}-${Date.now()}.pdf`;
+
+        try {
+          const { url } = await storagePut(`catalogues/${fileName}`, pdf, "application/pdf");
+          return { fileName, url, base64: null, productCount: products.length };
+        } catch (error) {
+          // A download should still work if object storage has a temporary issue.
+          console.warn("Wholesale catalogue could not be uploaded; returning it directly.", error);
+          return { fileName, url: null, base64: pdf.toString("base64"), productCount: products.length };
+        }
       }),
   }),
 
