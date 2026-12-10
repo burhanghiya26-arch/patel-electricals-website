@@ -32,6 +32,7 @@ function AdminNav({ current }: { current: string }) {
     { label: "Dashboard", path: "/admin" },
     { label: "Products", path: "/admin/products" },
     { label: "Categories", path: "/admin/categories" },
+    { label: "Catalogue PDF", path: "/admin/catalogue" },
     { label: "Inventory", path: "/admin/inventory" },
     { label: "Orders", path: "/admin/orders" },
     { label: "Billing", path: "/admin/billing" },
