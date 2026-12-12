@@ -7,9 +7,23 @@ import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { trpc } from "@/lib/trpc";
 import { toast } from "sonner";
-import { Minus, Plus, Search, ShoppingBag } from "lucide-react";
+import { Download, Minus, Plus, Search, ShoppingBag } from "lucide-react";
 
 type CartLine = { productId: number; quantity: number };
+
+function downloadBase64Pdf(base64: string, fileName: string) {
+  const bytes = atob(base64);
+  const data = new Uint8Array(bytes.length);
+  for (let index = 0; index < bytes.length; index += 1) data[index] = bytes.charCodeAt(index);
+  const url = URL.createObjectURL(new Blob([data], { type: "application/pdf" }));
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = fileName;
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  URL.revokeObjectURL(url);
+}
 
 export default function SalesmanOrderBooking() {
   const utils = trpc.useUtils();
@@ -19,6 +33,23 @@ export default function SalesmanOrderBooking() {
   const [selectedShopId, setSelectedShopId] = useState<number | null>(null);
   const products = trpc.salesmanOrders.products.useQuery(undefined, { enabled: Boolean(staff.data) });
   const savedShops = trpc.salesmanShops.list.useQuery(undefined, { enabled: Boolean(staff.data) });
+  const generateCatalogue = trpc.salesmanCatalogue.generate.useMutation({
+    onSuccess: result => {
+      if (result.url) {
+        const link = document.createElement("a");
+        link.href = result.url;
+        link.download = result.fileName;
+        link.target = "_blank";
+        document.body.appendChild(link);
+        link.click();
+        link.remove();
+      } else if (result.base64) {
+        downloadBase64Pdf(result.base64, result.fileName);
+      }
+      toast.success(`${result.productCount} products ka customer catalogue download ho gaya.`);
+    },
+    onError: error => toast.error(error.message),
+  });
   const selectedShopHistory = trpc.salesmanShops.history.useQuery(
     { shopId: selectedShopId || 0 },
     { enabled: Boolean(staff.data && selectedShopId) },
@@ -223,7 +254,16 @@ export default function SalesmanOrderBooking() {
             Shop account ki zarurat nahi. Wholesale rate par order book karein.
           </p>
         </div>
-        <div className="flex gap-2">
+        <div className="flex flex-wrap gap-2">
+          <Button
+            type="button"
+            variant="outline"
+            disabled={generateCatalogue.isPending}
+            onClick={() => generateCatalogue.mutate()}
+          >
+            <Download className="mr-2 h-4 w-4" />
+            {generateCatalogue.isPending ? "Catalogue ban raha hai..." : "Customer Catalogue PDF"}
+          </Button>
           <Button type="button" variant="outline" onClick={() => window.location.assign("/")}>
             ← Back to Website
           </Button>
