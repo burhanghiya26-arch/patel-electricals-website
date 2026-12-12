@@ -1,2183 +1,2844 @@
-import { COOKIE_NAME } from "@shared/const";
-import { getSessionCookieOptions } from "./_core/cookies";
-import { systemRouter } from "./_core/systemRouter";
-import { publicProcedure, router, protectedProcedure, adminProcedure, deliveryProcedure, salesmanProcedure } from "./_core/trpc";
-import { z } from "zod";
-import * as db from "./db";
-import { TRPCError } from "@trpc/server";
-import { storagePut } from "./storage";
-import { nanoid } from "nanoid";
-import { sendOrderTrackingWhatsApp, sendWhatsAppInvoice } from "./_core/whatsappNotification";
-import { generateInvoicePDF } from "./_core/invoiceGenerator";
-import { generateWholesaleCataloguePDF } from "./_core/wholesaleCatalogueGenerator";
-import { generateShippingLabel } from "./_core/shippingLabelGenerator";
-import { getShiprocketShippingQuote } from "./_core/shiprocket";
+import { eq, and, like, desc, asc, sql, or, lte, gte, lt, getTableColumns } from "drizzle-orm";
+import { drizzle } from "drizzle-orm/mysql2";
 import {
-  captureRazorpayPayment,
-  createRazorpayOrder,
-  fetchRazorpayPayment,
-  getRazorpayPublicConfig,
-  verifyRazorpaySignature,
-} from "./_core/razorpay";
-import { authenticateAdmin, createAdminAccount, verifyAdminToken } from "./_core/adminAuth";
-import jwt from "jsonwebtoken";
-import { parse as parseCookieHeader } from "cookie";
+  InsertUser, users, products, inventory, cartItems, orders, orderItems,
+  quotations, categories, gstConfiguration, shippingRates, pinCodeZones, inventoryMovement,
+  customerNotes, customerSegments, reviews, orderTracking, returnRequests, salesmanShops,
+  counterSales, counterSaleItems
+} from "../drizzle/schema";
+import { ENV } from './_core/env';
 
-// Helper to get a specific cookie from request (works without cookie-parser middleware)
-function getCookie(req: any, name: string): string | undefined {
-  const cookieHeader = req.headers?.cookie;
-  if (!cookieHeader) return undefined;
-  const parsed = parseCookieHeader(cookieHeader);
-  return parsed[name];
+let _db: ReturnType<typeof drizzle> | null = null;
+
+export async function getDb() {
+  if (!_db && process.env.DATABASE_URL) {
+    try {
+      _db = drizzle(process.env.DATABASE_URL);
+    } catch (error) {
+      console.warn("[Database] Failed to connect:", error);
+      _db = null;
+    }
+  }
+  return _db;
 }
-type ShippingCartItem = {
-  product: { shippingWeightKg: unknown };
+
+export async function executeRaw(sql: string): Promise<any> {
+  const db = await getDb();
+  if (!db) throw new Error("Database not available");
+  return await (db as any).execute(sql);
+}
+
+/**
+ * Adds the product-content columns when a new version of the website starts.
+ * Each ALTER is intentionally safe to run again: MySQL reports an existing
+ * column and we simply continue. This lets Railway deploy the feature without
+ * deleting or changing any existing products.
+ */
+export async function ensureProductContentColumns(): Promise<void> {
+  const db = await getDb();
+  if (!db) {
+    console.warn("[Database] Product content columns were not checked because the database is unavailable");
+    return;
+  }
+
+  const columns = [
+    { name: "keyFeatures", definition: "JSON NULL" },
+    { name: "specifications", definition: "JSON NULL" },
+    { name: "seoMetaDescription", definition: "TEXT NULL" },
+    { name: "seoKeywords", definition: "TEXT NULL" },
+  ];
+
+  for (const column of columns) {
+    try {
+      await (db as any).execute(`ALTER TABLE \`products\` ADD COLUMN \`${column.name}\` ${column.definition}`);
+      console.log(`[Database] Added products.${column.name}`);
+    } catch (error: any) {
+      // MySQL/MariaDB error 1060 means the column already exists.
+      if (error?.code !== "ER_DUP_FIELDNAME" && error?.errno !== 1060) {
+        throw error;
+      }
+    }
+  }
+}
+
+// ========================
+// USER FUNCTIONS
+// ========================
+
+export async function upsertUser(user: InsertUser): Promise<void> {
+  if (!user.openId) throw new Error("User openId is required for upsert");
+  const db = await getDb();
+  if (!db) { console.warn("[Database] Cannot upsert user: database not available"); return; }
+
+  try {
+    const values: InsertUser = { openId: user.openId };
+    const updateSet: Record<string, unknown> = {};
+    const textFields = ["name", "email", "loginMethod"] as const;
+    type TextField = (typeof textFields)[number];
+    const assignNullable = (field: TextField) => {
+      const value = user[field];
+      if (value === undefined) return;
+      const normalized = value ?? null;
+      values[field] = normalized;
+      updateSet[field] = normalized;
+    };
+    textFields.forEach(assignNullable);
+    if (user.lastSignedIn !== undefined) { values.lastSignedIn = user.lastSignedIn; updateSet.lastSignedIn = user.lastSignedIn; }
+    if (user.role !== undefined) { values.role = user.role; updateSet.role = user.role; }
+    else if (user.openId === ENV.ownerOpenId) { values.role = 'admin'; updateSet.role = 'admin'; }
+    if (!values.lastSignedIn) values.lastSignedIn = new Date();
+    if (Object.keys(updateSet).length === 0) updateSet.lastSignedIn = new Date();
+    await db.insert(users).values(values).onDuplicateKeyUpdate({ set: updateSet });
+  } catch (error) {
+    console.error("[Database] Failed to upsert user:", error);
+    throw error;
+  }
+}
+
+export async function getUserByOpenId(openId: string) {
+  const db = await getDb();
+  if (!db) return undefined;
+  const result = await db.select().from(users).where(eq(users.openId, openId)).limit(1);
+  return result.length > 0 ? result[0] : undefined;
+}
+
+export async function getUserById(id: number) {
+  const db = await getDb();
+  if (!db) return undefined;
+  const result = await db.select().from(users).where(eq(users.id, id)).limit(1);
+  return result.length > 0 ? result[0] : undefined;
+}
+
+export async function getUserByEmail(email: string) {
+  const db = await getDb();
+  if (!db) return undefined;
+  const result = await db.select().from(users).where(eq(users.email, email)).limit(1);
+  return result.length > 0 ? result[0] : undefined;
+}
+
+export async function insertNewUser(data: { openId: string; email: string; name?: string; loginMethod?: string; businessPhone?: string; role?: 'user' | 'dealer' | 'sales_rep' | 'admin' }): Promise<void> {
+  const dbConn = await getDb();
+  if (!dbConn) throw new Error('Database not available');
+  await dbConn.insert(users).values({
+    openId: data.openId,
+    email: data.email,
+    name: data.name ?? null,
+    loginMethod: data.loginMethod ?? 'email_phone',
+    businessPhone: data.businessPhone ?? null,
+    role: (data.role as any) ?? 'user',
+    lastSignedIn: new Date(),
+  } as any);
+}
+export async function getAllUsers(limit = 50, offset = 0) {
+  const db = await getDb();
+  if (!db) return [];
+  return await db.select().from(users).orderBy(desc(users.createdAt)).limit(limit).offset(offset);
+}
+
+export async function updateUserProfile(userId: number, data: Record<string, unknown>) {
+  const db = await getDb();
+  if (!db) return false;
+  await db.update(users).set({ ...data, updatedAt: new Date() } as any).where(eq(users.id, userId));
+  return true;
+}
+
+export async function updateUserCreditLimit(userId: number, creditLimit: number, creditApproved: boolean) {
+  const db = await getDb();
+  if (!db) return false;
+  await db.update(users).set({
+    creditLimit: String(creditLimit),
+    creditApproved,
+    updatedAt: new Date()
+  } as any).where(eq(users.id, userId));
+  return true;
+}
+
+// ========================
+// PRODUCT FUNCTIONS
+// ========================
+
+export async function getProductsByCategory(categoryId: number) {
+  const db = await getDb();
+  if (!db) return [];
+  return await db.select().from(products).where(and(eq(products.categoryId, categoryId), eq(products.isActive, true), eq(products.wholesaleOnly, false)));
+}
+
+export async function searchProducts(query: string, categoryId?: number, minPrice?: number, maxPrice?: number) {
+  const db = await getDb();
+  if (!db) return [];
+  const searchPattern = `%${query}%`;
+  const conditions: any[] = [
+    eq(products.isActive, true),
+    eq(products.wholesaleOnly, false),
+    or(
+      like(products.partNumber, searchPattern),
+      like(products.name, searchPattern),
+      like(products.description, searchPattern)
+    )
+  ];
+  if (categoryId) conditions.push(eq(products.categoryId, categoryId));
+  
+  // Add price range filtering - compare as DECIMAL
+  if (minPrice !== undefined) {
+    conditions.push(gte(sql`CAST(${products.basePrice} AS DECIMAL(10,2))`, minPrice));
+  }
+  if (maxPrice !== undefined) {
+    conditions.push(lte(sql`CAST(${products.basePrice} AS DECIMAL(10,2))`, maxPrice));
+  }
+  
+  return await db.select().from(products).where(and(...conditions));
+}
+
+export async function getProductById(id: number) {
+  const db = await getDb();
+  if (!db) return undefined;
+  const result = await db.select().from(products).where(eq(products.id, id)).limit(1);
+  return result.length > 0 ? result[0] : undefined;
+}
+
+export async function getProductByPartNumber(partNumber: string) {
+  const db = await getDb();
+  if (!db) return undefined;
+  const result = await db.select().from(products).where(eq(products.partNumber, partNumber)).limit(1);
+  return result.length > 0 ? result[0] : undefined;
+}
+
+export async function getAllProducts(limit = 50, offset = 0) {
+  const db = await getDb();
+  if (!db) return [];
+  return await db.select({
+    ...getTableColumns(products),
+    quantityInStock: inventory.quantityInStock,
+    minimumOrderQuantity: inventory.minimumOrderQuantity,
+  }).from(products)
+    .leftJoin(inventory, eq(products.id, inventory.productId))
+    .where(and(eq(products.isActive, true), eq(products.wholesaleOnly, false)))
+    .limit(limit)
+    .offset(offset);
+}
+export async function getAllProductsAdmin(limit = 100, offset = 0) {
+  const db = await getDb();
+  if (!db) return [];
+
+  try {
+    return await db
+      .select()
+      .from(products)
+      .where(eq(products.isActive, true))
+      .limit(limit)
+      .offset(offset);
+  } catch (err) {
+    console.error("GET ALL PRODUCTS ERROR =", err);
+    throw err;
+  }
+}
+
+/**
+ * The public wholesale catalogue deliberately exposes only products that have
+ * a wholesale price. It also includes wholesale-only products, because this
+ * list is meant for wholesale buyers rather than regular website shoppers.
+ */
+function getCatalogueImageUrls(imageUrl: string | null, productImages: unknown): string[] {
+  let uploadedImages: unknown = productImages;
+  if (typeof productImages === "string") {
+    try {
+      uploadedImages = JSON.parse(productImages);
+    } catch {
+      uploadedImages = [];
+    }
+  }
+
+  const extraImages = Array.isArray(uploadedImages)
+    ? uploadedImages.filter((url): url is string => typeof url === "string" && url.trim().length > 0)
+    : [];
+  return Array.from(new Set([imageUrl, ...extraImages].filter((url): url is string => Boolean(url && url.trim()))));
+}
+
+export async function getWholesaleCatalogueProducts() {
+  const [allProducts, allCategories, allInventory] = await Promise.all([
+    getAllProductsAdmin(1000, 0),
+    getAllCategories(),
+    getAllInventory(),
+  ]);
+  const categoryNames = new Map(allCategories.map(category => [category.id, category.name]));
+  const stockByProductId = new Map(allInventory.map(item => [item.productId, item.quantityInStock]));
+
+  return allProducts
+    .filter(product => product.wholesalePrice !== null && Number(product.wholesalePrice) > 0)
+    .map(product => {
+      const minimumQuantity = product.wholesaleMinQty || 1;
+      return {
+        id: product.id,
+        name: product.name,
+        imageUrl: product.imageUrl,
+        images: getCatalogueImageUrls(product.imageUrl, product.productImages),
+        wholesalePrice: product.wholesalePrice,
+        wholesaleMinQty: minimumQuantity,
+        categoryId: product.categoryId,
+        categoryName: categoryNames.get(product.categoryId) || "General",
+        // We do not show stock count to customers, but an unavailable product
+        // must be visibly marked and cannot be added to their order.
+        availableQuantity: Math.max(0, Number(stockByProductId.get(product.id) || 0)),
+        inStock: Number(stockByProductId.get(product.id) || 0) >= minimumQuantity,
+      };
+    });
+}
+
+/**
+ * A wholesale buyer may place an order without creating a website login.  We
+ * still create or reuse a normal customer row so the existing Orders/Admin
+ * screens can safely display and manage that order.
+ */
+export async function getOrCreateWholesaleCustomer(input: {
+  name: string;
+  phone: string;
+  shopName?: string;
+  shippingAddress: string;
+}) {
+  const database = await getDb();
+  if (!database) throw new Error("Database not available");
+
+  const phoneKey = input.phone.replace(/\D/g, "").slice(-15);
+  if (phoneKey.length < 8) throw new Error("A valid mobile number is required");
+
+  const openId = `wholesale_${phoneKey}`;
+  let customer = await getUserByOpenId(openId);
+
+  if (customer) {
+    await database.update(users).set({
+      name: input.name,
+      businessName: input.shopName || null,
+      businessPhone: input.phone,
+      businessAddress: input.shippingAddress,
+      lastSignedIn: new Date(),
+      updatedAt: new Date(),
+    } as any).where(eq(users.id, customer.id));
+    customer = await getUserByOpenId(openId);
+  } else {
+    try {
+      await database.insert(users).values({
+        openId,
+        name: input.name,
+        businessName: input.shopName || null,
+        businessPhone: input.phone,
+        businessAddress: input.shippingAddress,
+        loginMethod: "wholesale_order",
+        role: "user",
+        lastSignedIn: new Date(),
+      } as any);
+    } catch (error: any) {
+      // Two submits with the same number can race. The row is safe to reuse.
+      if (error?.code !== "ER_DUP_ENTRY" && error?.errno !== 1062) throw error;
+    }
+    customer = await getUserByOpenId(openId);
+  }
+
+  if (!customer) throw new Error("Wholesale customer could not be saved");
+  return customer;
+}
+
+export async function createProduct(data: any) {
+  const db = await getDb();
+  if (!db) return undefined;
+  
+  const insertData: any = {
+    partNumber: data.partNumber || `PART-${Date.now()}`,
+    name: data.name || 'Unnamed Product',
+    description: data.description || null,
+    categoryId: data.categoryId || 1,
+    keyFeatures: data.keyFeatures || null,
+    specifications: data.specifications || null,
+    seoMetaDescription: data.seoMetaDescription || null,
+    seoKeywords: data.seoKeywords || null,
+    basePrice: String(data.basePrice || '0'),
+    counterPrice: data.counterPrice ? String(data.counterPrice) : null,
+    defaultUnit: ["piece", "meter", "roll", "box"].includes(data.defaultUnit) ? data.defaultUnit : "piece",
+    wholesalePrice: data.wholesalePrice ? String(data.wholesalePrice) : null,
+    salesmanCommissionPerUnit: String(Math.max(0, Number(data.salesmanCommissionPerUnit || 0))),
+    purchaseCost: data.purchaseCost ? String(data.purchaseCost) : null,
+    wholesaleMinQty: Number(data.wholesaleMinQty || 1),
+    wholesaleOnly: Boolean(data.wholesaleOnly),
+    compatibleModels: data.compatibleModels || null,
+    compatibleBrands: data.compatibleBrands || null,
+    alternatePartNumbers: data.alternatePartNumbers || null,
+    imageUrl: data.imageUrl || null,
+    productImages: data.productImages || null,
+    explodedViewUrl: data.explodedViewUrl || null,
+    colorOptions: data.colorOptions || null,
+    sizeOptions: data.sizeOptions || null,
+    stockQty: Number(data.stockQty || 0),
+    minOrderQty: Number(data.minOrderQty || 1),
+    isActive: data.isActive !== undefined ? Boolean(data.isActive) : true,
+  };
+  
+  const result = await db.insert(products).values(insertData);
+  return result;
+}
+
+export async function updateProduct(id: number, data: Record<string, unknown>) {
+  const db = await getDb();
+  if (!db) return false;
+
+  try {
+    await db
+      .update(products)
+      .set({ ...data, updatedAt: new Date() } as any)
+      .where(eq(products.id, id));
+
+    return true;
+  } catch (err) {
+    console.error("UPDATE PRODUCT ERROR =", err);
+    throw err;
+  }
+}
+
+export async function deleteProduct(id: number) {
+  const db = await getDb();
+  if (!db) return false;
+  await db.update(products).set({ isActive: false, updatedAt: new Date() } as any).where(eq(products.id, id));
+  return true;
+}
+
+// ========================
+// CATEGORY FUNCTIONS
+// ========================
+
+export async function getAllCategories() {
+  const db = await getDb();
+  if (!db) return [];
+  return await db.select().from(categories);
+}
+
+export async function createCategory(data: any) {
+  const db = await getDb();
+  if (!db) return undefined;
+  return await db.insert(categories).values(data);
+}
+
+export async function updateCategory(id: number, name: string, description?: string) {
+  const db = await getDb();
+  if (!db) return false;
+  await db.update(categories)
+    .set({
+      name,
+      description: description || null,
+    })
+    .where(eq(categories.id, id));
+  return true;
+}
+
+export async function deleteCategory(id: number) {
+  const db = await getDb();
+  if (!db) return false;
+  await db.delete(categories).where(eq(categories.id, id));
+  return true;
+}
+
+// ========================
+// INVENTORY FUNCTIONS
+// ========================
+
+export async function getInventoryByProductId(productId: number) {
+  const db = await getDb();
+  if (!db) return undefined;
+  const result = await db.select().from(inventory).where(eq(inventory.productId, productId)).limit(1);
+  return result.length > 0 ? result[0] : undefined;
+}
+
+export async function getAllInventory() {
+  const db = await getDb();
+  if (!db) return [];
+  return await db.select().from(inventory);
+}
+
+export async function upsertInventory(productId: number, data: any) {
+  const db = await getDb();
+  if (!db) return false;
+  const existing = await getInventoryByProductId(productId);
+  if (existing) {
+    await db.update(inventory).set({ ...data, updatedAt: new Date() } as any).where(eq(inventory.id, existing.id));
+  } else {
+    await db.insert(inventory).values({ productId, ...data } as any);
+  }
+  return true;
+}
+
+// ========================
+// CART FUNCTIONS
+// ========================
+
+export async function getCartItems(userId: number) {
+  const db = await getDb();
+  if (!db) return [];
+  return await db.select().from(cartItems).where(eq(cartItems.userId, userId));
+}
+
+export async function addToCart(userId: number, productId: number, quantity: number, price?: number, selectedColor?: string, selectedSize?: string) {
+  const db = await getDb();
+  if (!db) return undefined;
+  const existing = await db.select().from(cartItems).where(
+    and(eq(cartItems.userId, userId), eq(cartItems.productId, productId))
+  ).limit(1);
+  if (existing.length > 0) {
+    await db.update(cartItems).set({ quantity: existing[0].quantity + quantity, selectedColor: selectedColor || existing[0].selectedColor, selectedSize: selectedSize || existing[0].selectedSize, updatedAt: new Date() }).where(eq(cartItems.id, existing[0].id));
+    return existing[0];
+  }
+  return await db.insert(cartItems).values({ productId, quantity, userId, addedPrice: price ? String(price) : undefined, selectedColor, selectedSize } as any);
+}
+
+export async function removeFromCart(cartItemId: number) {
+  const db = await getDb();
+  if (!db) return false;
+  await db.delete(cartItems).where(eq(cartItems.id, cartItemId));
+  return true;
+}
+
+export async function clearCart(userId: number) {
+  const db = await getDb();
+  if (!db) return false;
+  await db.delete(cartItems).where(eq(cartItems.userId, userId));
+  return true;
+}
+
+// ========================
+// ORDER FUNCTIONS
+// ========================
+
+export async function createOrder(orderData: any): Promise<number | undefined> {
+  const db = await getDb();
+  if (!db) return undefined;
+  const result = await db.insert(orders).values(orderData);
+
+  // MySQL returns insertId in the result
+  return (result as any)[0]?.insertId || (result as any).insertId || undefined;
+}
+
+export async function getOrderById(id: number) {
+  const db = await getDb();
+  if (!db) return undefined;
+  const result = await db.select().from(orders).where(eq(orders.id, id)).limit(1);
+  return result.length > 0 ? result[0] : undefined;
+}
+
+// ========================
+// COUNTER / REPAIR / SITE BILLING
+// ========================
+
+type CounterBillItemDraft = {
+  productId?: number | null;
+  sourceType: "shop_stock" | "outside_material" | "repair_labour" | "fitting_charge";
+  description: string;
+  unit: string;
   quantity: number;
+  listedRate: number;
+  unitPrice: number;
+  purchaseCost: number;
 };
 
-async function getCheckoutShippingQuote(
-  pincode: string,
-  orderAmount: number,
-  items: ShippingCartItem[],
-) {
-  // Pin codes deliberately saved in Admin > Shipping are the Surat/local
-  // delivery zones. They continue to use the delivery-boy OTP workflow.
-  const localQuote = await db.getShippingQuoteByPincode(pincode, orderAmount);
-  if (localQuote.available) {
-    return { ...localQuote, deliveryMethod: "local_delivery" as const, message: undefined as string | undefined };
-  }
+type CounterBillDraft = {
+  billNumber: string;
+  saleType: "counter" | "repair" | "site_work";
+  customerName?: string;
+  customerPhone?: string;
+  customerAddress?: string;
+  customerEmail?: string;
+  workDescription?: string;
+  deliveryDate?: string;
+  quotationNumber?: string;
+  paymentMethod: "cash" | "upi" | "card" | "bank_transfer" | "credit";
+  amountPaid: number;
+  showDiscount: boolean;
+  notes?: string;
+  createdByUserId: number;
+  items: CounterBillItemDraft[];
+};
 
-  const missingWeight = items.some(item => {
-    const weight = Number(item.product.shippingWeightKg);
-    return !Number.isFinite(weight) || weight <= 0;
-  });
-  if (missingWeight) {
-    return {
-      available: false,
-      shippingCost: 0,
-      isFreeShipping: false,
-      areaName: "",
-      deliveryMethod: "shiprocket" as const,
-      message: "Shipping weight is not set for one or more products. Please contact us.",
-    };
-  }
+const roundCounterMoney = (amount: number) => Math.round((amount + Number.EPSILON) * 100) / 100;
 
-  const weightKg = items.reduce(
-    (sum, item) => sum + Number(item.product.shippingWeightKg) * item.quantity,
-    0,
-  );
-  try {
-    const quote = await getShiprocketShippingQuote({ deliveryPincode: pincode, weightKg, cod: false });
-    return { ...quote, isFreeShipping: false, areaName: "", deliveryMethod: "shiprocket" as const };
-  } catch (error) {
-    console.error("[Shipping] Shiprocket quote failed", error);
-    return {
-      available: false,
-      shippingCost: 0,
-      isFreeShipping: false,
-      areaName: "",
-      deliveryMethod: "shiprocket" as const,
-      message: "Delivery charge could not be calculated. Please try again.",
-    };
-  }
+export async function getCounterBillingProducts() {
+  const db = await getDb();
+  if (!db) return [];
+  return db.select({
+    id: products.id,
+    name: products.name,
+    partNumber: products.partNumber,
+    basePrice: products.basePrice,
+    counterPrice: products.counterPrice,
+    defaultUnit: products.defaultUnit,
+    purchaseCost: products.purchaseCost,
+    imageUrl: products.imageUrl,
+    quantityInStock: inventory.quantityInStock,
+  }).from(products)
+    .leftJoin(inventory, eq(products.id, inventory.productId))
+    .where(eq(products.isActive, true))
+    .orderBy(asc(products.name))
+    .limit(500);
 }
 
-async function prepareOrderFromCart(userId: number, shippingPincode: string) {
-  const cartItemsList = await db.getCartItems(userId);
-  if (cartItemsList.length === 0) {
-    throw new TRPCError({ code: "BAD_REQUEST", message: "Cart is empty" });
-  }
+export async function getCounterSaleById(counterSaleId: number) {
+  const db = await getDb();
+  if (!db) return undefined;
+  const sales = await db.select().from(counterSales).where(eq(counterSales.id, counterSaleId)).limit(1);
+  if (!sales[0]) return undefined;
+  const items = await db.select().from(counterSaleItems)
+    .where(eq(counterSaleItems.counterSaleId, counterSaleId))
+    .orderBy(asc(counterSaleItems.id));
+  return { ...sales[0], items };
+}
 
-  let totalAmount = 0;
-  const orderItemsData: Array<{
-    productId: number;
-    quantity: number;
-    unitPrice: string;
-    totalPrice: string;
-    purchaseCost?: string;
-    selectedColor?: string;
-    selectedSize?: string;
-  }> = [];
-  const shippingItems: ShippingCartItem[] = [];
+export async function getRecentCounterSales(limit = 30) {
+  const db = await getDb();
+  if (!db) return [];
+  return db.select().from(counterSales).orderBy(desc(counterSales.createdAt)).limit(limit);
+}
 
-  for (const item of cartItemsList) {
-    const product = await db.getProductById(item.productId);
-    if (!product) continue;
-    const inventory = await db.getInventoryByProductId(item.productId);
-    const availableStock = inventory?.quantityInStock || 0;
-    if (availableStock < item.quantity) {
-      throw new TRPCError({
-        code: "BAD_REQUEST",
-        message: `${product.name} has only ${availableStock} units available, but you requested ${item.quantity}`,
-      });
-    }
-    const itemTotal = Number(product.basePrice) * item.quantity;
-    totalAmount += itemTotal;
-    orderItemsData.push({
-      productId: item.productId,
-      quantity: item.quantity,
-      unitPrice: String(Number(product.basePrice)),
-      totalPrice: String(itemTotal),
-      purchaseCost: product.purchaseCost !== null && product.purchaseCost !== undefined ? String(Number(product.purchaseCost)) : undefined,
-      selectedColor: item.selectedColor || undefined,
-      selectedSize: item.selectedSize || undefined,
-    });
-    shippingItems.push({ product, quantity: item.quantity });
+/**
+ * Customer invoices and internal quick stock sales use separate sequences.
+ * Quick sales should never create gaps in the customer-facing CNT series.
+ */
+export async function getNextCounterBillNumber(isQuickSale = false) {
+  const db = await getDb();
+  if (!db) throw new Error("Database is unavailable");
+  if (isQuickSale) {
+    const rows = await db.select({ latestId: sql<number>`COALESCE(MAX(${counterSales.id}), 0)` }).from(counterSales);
+    return `QCK-${String(Number(rows[0]?.latestId || 0) + 1).padStart(4, "0")}`;
   }
+  const rows = await db.select({ invoiceCount: sql<number>`COUNT(*)` }).from(counterSales)
+    .where(sql`${counterSales.billNumber} LIKE 'CNT-%' AND (${counterSales.notes} IS NULL OR ${counterSales.notes} NOT LIKE '[quick-stock-sale]%')`);
+  return `CNT-${String(Number(rows[0]?.invoiceCount || 0) + 1).padStart(4, "0")}`;
+}
 
-  if (orderItemsData.length === 0) {
-    throw new TRPCError({ code: "BAD_REQUEST", message: "Cart contains unavailable products." });
-  }
-  if (!/^\d{6}$/.test(shippingPincode)) {
-    throw new TRPCError({ code: "BAD_REQUEST", message: "A valid 6-digit pincode is required." });
-  }
+/** Counter/repair/site bills where the customer still has money due. */
+export async function getCounterSalesWithDue(limit = 100) {
+  const db = await getDb();
+  if (!db) return [];
+  return db.select().from(counterSales)
+    .where(sql`CAST(${counterSales.balanceDue} AS DECIMAL(12,2)) > 0`)
+    .orderBy(desc(counterSales.createdAt))
+    .limit(limit);
+}
 
-  const shippingQuote = await getCheckoutShippingQuote(shippingPincode, totalAmount, shippingItems);
-  if (!shippingQuote.available) {
-    throw new TRPCError({
-      code: "BAD_REQUEST",
-      message: shippingQuote.message || "Delivery is not available for this pincode.",
-    });
-  }
+/**
+ * Adds a payment to a saved bill without ever allowing its received amount to
+ * exceed the bill total. The invoice switches to paid automatically when the
+ * remaining balance reaches zero.
+ */
+export async function receiveCounterSalePayment(input: {
+  billId: number;
+  amount: number;
+  paymentMethod: "cash" | "upi" | "card" | "bank_transfer" | "credit";
+}) {
+  const db = await getDb();
+  if (!db) throw new Error("Database is unavailable");
+  const bill = await getCounterSaleById(input.billId);
+  if (!bill) throw new Error("Bill was not found");
 
+  const due = roundCounterMoney(Number(bill.balanceDue || 0));
+  const amount = roundCounterMoney(Number(input.amount));
+  if (due <= 0) throw new Error("This bill is already paid.");
+  if (!Number.isFinite(amount) || amount <= 0) throw new Error("Enter a valid received amount.");
+  if (amount > due) throw new Error(`Received amount cannot be more than the due amount (${due}).`);
+
+  const totalAmount = roundCounterMoney(Number(bill.totalAmount || 0));
+  const amountPaid = roundCounterMoney(Number(bill.amountPaid || 0) + amount);
+  const balanceDue = roundCounterMoney(Math.max(0, totalAmount - amountPaid));
+  const paymentStatus = balanceDue <= 0 ? "paid" : "partial";
+  await db.update(counterSales).set({
+    amountPaid: String(amountPaid),
+    balanceDue: String(balanceDue),
+    paymentStatus,
+    paymentMethod: input.paymentMethod,
+    updatedAt: new Date(),
+  }).where(eq(counterSales.id, input.billId));
+
+  return getCounterSaleById(input.billId);
+}
+
+function indiaDateString(date = new Date()) {
+  const parts = new Intl.DateTimeFormat("en-US", {
+    timeZone: "Asia/Kolkata", year: "numeric", month: "2-digit", day: "2-digit",
+  }).formatToParts(date);
+  const get = (type: string) => parts.find(part => part.type === type)?.value || "";
+  return `${get("year")}-${get("month")}-${get("day")}`;
+}
+
+/** Start/end timestamps for one India calendar day. Database timestamps are
+ * stored in UTC, so DATE(createdAt) was incorrectly using the server date. */
+function indiaDateRange(date: string) {
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(date);
+  if (!match) throw new Error("Invalid report date");
+  const year = Number(match[1]);
+  const month = Number(match[2]) - 1;
+  const day = Number(match[3]);
+  const start = new Date(Date.UTC(year, month, day, 0, 0, 0) - (5.5 * 60 * 60 * 1000));
+  return { start, end: new Date(start.getTime() + (24 * 60 * 60 * 1000)) };
+}
+
+function indiaMonthRange(month: string) {
+  const match = /^(\d{4})-(\d{2})$/.exec(month);
+  if (!match) throw new Error("Invalid report month");
+  const year = Number(match[1]);
+  const monthIndex = Number(match[2]) - 1;
+  const start = new Date(Date.UTC(year, monthIndex, 1, 0, 0, 0) - (5.5 * 60 * 60 * 1000));
+  const end = new Date(Date.UTC(year, monthIndex + 1, 1, 0, 0, 0) - (5.5 * 60 * 60 * 1000));
+  return { start, end };
+}
+
+export async function getCounterSalesTodaySummary() {
+  return getCounterSalesSummaryByDate(indiaDateString());
+}
+
+export async function getCounterSalesSummaryByDate(date: string) {
+  const db = await getDb();
+  if (!db) return { billCount: 0, totalSales: 0, totalReceived: 0, totalDue: 0, totalProfit: 0 };
+  const range = indiaDateRange(date);
+  const rows = await db.select({
+    billCount: sql<number>`COUNT(*)`,
+    totalSales: sql<string>`COALESCE(SUM(${counterSales.totalAmount}), 0)`,
+    totalReceived: sql<string>`COALESCE(SUM(${counterSales.amountPaid}), 0)`,
+    totalDue: sql<string>`COALESCE(SUM(${counterSales.balanceDue}), 0)`,
+    totalProfit: sql<string>`COALESCE(SUM(${counterSales.grossProfit}), 0)`,
+  }).from(counterSales).where(and(
+    gte(counterSales.createdAt, range.start),
+    lt(counterSales.createdAt, range.end),
+  ));
+  const selectedDate = rows[0];
   return {
-    orderItemsData,
-    shippingQuote,
-    subtotal: totalAmount,
-    totalAmount: totalAmount + shippingQuote.shippingCost,
+    billCount: Number(selectedDate?.billCount || 0),
+    totalSales: Number(selectedDate?.totalSales || 0),
+    totalReceived: Number(selectedDate?.totalReceived || 0),
+    totalDue: Number(selectedDate?.totalDue || 0),
+    totalProfit: Number(selectedDate?.totalProfit || 0),
   };
 }
 
-export const appRouter = router({
-  system: systemRouter,
-
-  auth: router({
-    me: publicProcedure.query(opts => opts.ctx.user),
-    logout: publicProcedure.mutation(({ ctx }) => {
-      const cookieOptions = getSessionCookieOptions(ctx.req);
-      ctx.res.clearCookie(COOKIE_NAME, { ...cookieOptions, maxAge: -1 });
-      return { success: true } as const;
-    }),
-  }),
-
-  admin: router({
-    login: publicProcedure
-      .input(z.object({ email: z.string().email(), password: z.string().min(1) }))
-      .mutation(async ({ input, ctx }) => {
-        const result = await authenticateAdmin(input.email, input.password);
-        if (!result.success) {
-          throw new TRPCError({ code: 'UNAUTHORIZED', message: result.error || 'Authentication failed' });
-        }
-        
-        // Set admin session cookie
-        const cookieOptions = getSessionCookieOptions(ctx.req);
-        ctx.res.cookie(COOKIE_NAME, result.token, { ...cookieOptions, maxAge: 7 * 24 * 60 * 60 * 1000 });
-        
-        return { success: true, token: result.token };
-      }),
-
-    logout: publicProcedure.mutation(({ ctx }) => {
-      const cookieOptions = getSessionCookieOptions(ctx.req);
-      ctx.res.clearCookie(COOKIE_NAME, { ...cookieOptions, maxAge: -1 });
-      return { success: true };
-    }),
-
-    setupAdmin: publicProcedure
-      .input(z.object({ email: z.string().email(), password: z.string().min(6) }))
-      .mutation(async ({ input }) => {
-        // This should only work if no admin exists yet (first time setup)
-        const result = await createAdminAccount(input.email, input.password);
-        if (!result.success) {
-          throw new TRPCError({ code: 'BAD_REQUEST', message: result.error || 'Failed to create admin account' });
-        }
-        return { success: true };
-      }),
-  }),
-
-  customer: router({
-// OLD LOGIN - Will be removed after migration
-    login: publicProcedure
-      .input(z.object({ email: z.string().email(), password: z.string().min(1) }))
-      .mutation(async ({ input, ctx }) => {
-        const customer = await db.getCustomerByEmail(input.email);
-        if (!customer) {
-          throw new TRPCError({ code: 'UNAUTHORIZED', message: 'Customer not found' });
-        }
-
-        const bcrypt = await import('bcryptjs').then(m => m.default || m);
-        const isPasswordValid = await bcrypt.compare(input.password, customer.passwordHash);
-        if (!isPasswordValid) {
-          throw new TRPCError({ code: 'UNAUTHORIZED', message: 'Invalid password' });
-        }
-        
-        const token = jwt.sign(
-          { id: customer.id, email: customer.email, type: 'customer' },
-          process.env.JWT_SECRET || 'secret',
-          { expiresIn: '7d' }
-        );
-        
-        const cookieOptions = getSessionCookieOptions(ctx.req);
-        ctx.res.cookie('customer_session', token, { ...cookieOptions, maxAge: 7 * 24 * 60 * 60 * 1000 });
-        
-        return { success: true, token, customerId: customer.id };
-      }),
-
-    register: publicProcedure
-      .input(z.object({ email: z.string().email(), password: z.string().min(6), phone: z.string().optional(), name: z.string().optional() }))
-      .mutation(async ({ input }) => {
-        const existing = await db.getCustomerByEmail(input.email);
-        if (existing) {
-          throw new TRPCError({ code: 'BAD_REQUEST', message: 'Email already registered' });
-        }
-        
-        const bcrypt = await import('bcryptjs').then(m => m.default || m);
-        const passwordHash = await bcrypt.hash(input.password, 10);
-        
-        const result = await db.createCustomer({
-          email: input.email,
-          passwordHash,
-          phone: input.phone,
-          name: input.name
-        });
-        
-        return { success: true, customerId: result.id };
-      }),
-
-    logout: publicProcedure.mutation(({ ctx }) => {
-      ctx.res.clearCookie('customer_session');
-      return { success: true };
-    }),
-    // Email+phone login - finds or creates user, sets 30-day session cookie
-    loginByEmailPhone: publicProcedure
-      .input(z.object({ email: z.string().email(), phone: z.string().min(6) }))
-      .mutation(async ({ input, ctx }) => {
-        let user = await db.getUserByEmail(input.email);
-        if (!user) {
-          // Create new user with direct insert (more reliable than upsert)
-          const guestOpenId = `guest_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`;
-          try {
-            await db.insertNewUser({
-              openId: guestOpenId,
-              email: input.email,
-              name: input.email.split('@')[0],
-              loginMethod: 'email_phone',
-              businessPhone: input.phone,
-              role: 'user',
-            });
-          } catch (insertErr: any) {
-            // If insert fails due to duplicate email, try to get existing user
-            console.warn('[CustomerLogin] Insert failed, trying to fetch existing user:', insertErr.message);
-          }
-          user = await db.getUserByEmail(input.email);
-          if (!user) throw new TRPCError({ code: 'INTERNAL_SERVER_ERROR', message: 'Failed to create user account. Please try again.' });
-        }
-        // Update phone if provided
-        if (input.phone && !user.businessPhone) {
-          await db.updateUserProfile(user.id, { businessPhone: input.phone });
-        }
-        const token = jwt.sign(
-          { id: user.id, email: user.email, type: 'user' },
-          process.env.JWT_SECRET || 'secret',
-          { expiresIn: '30d' }
-        );
-
-        const cookieOptions = getSessionCookieOptions(ctx.req);
-        ctx.res.cookie('customer_session', token, { ...cookieOptions, maxAge: 30 * 24 * 60 * 60 * 1000 });
-        return { success: true, userId: user.id, email: user.email, name: user.name };
-      }),
-    // Get current customer session data with orders and quotations
-    getMyData: publicProcedure.query(async ({ ctx }) => {
-      const token = getCookie(ctx.req, 'customer_session');
-      if (!token) return null;
-      try {
-        const decoded = jwt.verify(token, process.env.JWT_SECRET || 'secret') as { id: number; email: string };
-        const user = await db.getUserById(decoded.id);
-        if (!user) return null;
-        const userOrders = await db.getOrdersByUserId(user.id);
-        let userQuotations: any[] = [];
-        try { userQuotations = await db.getQuotationsByUserId(user.id); } catch {}
-        return { user: { id: user.id, email: user.email, name: user.name, phone: user.businessPhone },orders: userOrders, quotations: userQuotations };
-      } catch {
-        return null;
-      }
-    }),
-    logoutSession: publicProcedure.mutation(({ ctx }) => {
-      ctx.res.clearCookie('customer_session');
-      return { success: true };
-    }),
-  }),
-
-  delivery: router({
-    login: publicProcedure
-      .input(z.object({ email: z.string().email(), password: z.string().min(1) }))
-      .mutation(async ({ input, ctx }) => {
-        const staff = await db.authenticateDeliveryStaff(input.email, input.password);
-        if (!staff) {
-          throw new TRPCError({ code: "UNAUTHORIZED", message: "Invalid delivery login details" });
-        }
-
-        const token = jwt.sign(
-          { id: staff.id, email: staff.email, type: "delivery" },
-          process.env.JWT_SECRET || "secret",
-          { expiresIn: "7d" },
-        );
-        const cookieOptions = getSessionCookieOptions(ctx.req);
-        ctx.res.cookie("customer_session", token, { ...cookieOptions, maxAge: 7 * 24 * 60 * 60 * 1000 });
-        return { success: true, name: staff.name };
-      }),
-
-    logout: publicProcedure.mutation(({ ctx }) => {
-      ctx.res.clearCookie("customer_session");
-      return { success: true };
-    }),
-
-    me: deliveryProcedure.query(({ ctx }) => ({
-      id: ctx.user.id,
-      name: ctx.user.name,
-      email: ctx.user.email,
-    })),
-
-    assignedOrders: deliveryProcedure.query(({ ctx }) =>
-      db.getDeliveryOrdersForStaff(ctx.user.id),
-    ),
-
-    confirmOtp: deliveryProcedure
-      .input(z.object({ orderId: z.number().int().positive(), otp: z.string().regex(/^\d{6}$/, "Enter the 6-digit OTP") }))
-      .mutation(async ({ ctx, input }) => {
-        const result = await db.confirmDeliveryWithOtp(input.orderId, ctx.user.id, input.otp);
-        if (!result.success) {
-          throw new TRPCError({ code: "BAD_REQUEST", message: result.message });
-        }
-        await db.deductInventoryForOrder(input.orderId);
-        return { success: true, message: result.message };
-      }),
-
-    customerOtp: protectedProcedure
-      .input(z.number().int().positive())
-      .query(async ({ ctx, input: orderId }) => {
-        const order = await db.getOrderById(orderId);
-        if (!order || order.userId !== ctx.user.id) {
-          throw new TRPCError({ code: "NOT_FOUND", message: "Order not found" });
-        }
-        if (order.orderStatus !== "shipped") return { otp: null };
-        return { otp: await db.getDeliveryOtpForCustomer(orderId) };
-      }),
-
-    listStaff: adminProcedure.query(() => db.getDeliveryStaff()),
-
-    createStaff: adminProcedure
-      .input(z.object({
-        name: z.string().trim().min(2),
-        email: z.string().email(),
-        phone: z.string().trim().min(6).max(20).optional(),
-        password: z.string().min(6),
-      }))
-      .mutation(async ({ input }) => {
-        try {
-          const staff = await db.createDeliveryStaff(input);
-          return { success: true, staffId: staff.id };
-        } catch (error: any) {
-          throw new TRPCError({ code: "BAD_REQUEST", message: error.message || "Could not create delivery staff" });
-        }
-      }),
-
-    assignOrder: adminProcedure
-      .input(z.object({ orderId: z.number().int().positive(), deliveryStaffId: z.number().int().positive() }))
-      .mutation(async ({ input }) => {
-        try {
-          await db.assignOrderToDeliveryStaff(input.orderId, input.deliveryStaffId);
-          return { success: true };
-        } catch (error: any) {
-          throw new TRPCError({ code: "BAD_REQUEST", message: error.message || "Could not assign delivery order" });
-        }
-      }),
-  }),
-
-  products: router({
-    list: publicProcedure
-      .input(z.object({ limit: z.number().min(1).max(100).default(20), offset: z.number().min(0).default(0) }))
-      .query(async ({ input }) => db.getAllProducts(input.limit, input.offset)),
-
-    search: publicProcedure
-      .input(z.object({ 
-        query: z.string().min(1), 
-        categoryId: z.number().optional(),
-        minPrice: z.number().optional(),
-        maxPrice: z.number().optional()
-      }))
-      .query(async ({ input }) => db.searchProducts(input.query, input.categoryId, input.minPrice, input.maxPrice)),
-
-    getById: publicProcedure
-      .input(z.number())
-      .query(async ({ input }) => {
-        const product = await db.getProductById(input);
-        if (!product) throw new TRPCError({ code: 'NOT_FOUND' });
-        if (product.wholesaleOnly) throw new TRPCError({ code: 'NOT_FOUND' });
-        const inventory = await db.getInventoryByProductId(input);
-        return { product, inventory };
-      }),
-
-    getByCategory: publicProcedure
-      .input(z.number())
-      .query(async ({ input }) => db.getProductsByCategory(input)),
-
-    getCategories: publicProcedure.query(async () => db.getAllCategories()),
-
-    getInventory: publicProcedure.query(async () => db.getAllInventory()),
-
-    create: adminProcedure
-      .input(z.object({
-        partNumber: z.string(), name: z.string(), description: z.string().optional(),
-        keyFeatures: z.array(z.string()).optional(),
-        specifications: z.array(z.object({ name: z.string(), value: z.string() })).optional(),
-        seoMetaDescription: z.string().max(320).optional(),
-        seoKeywords: z.string().max(1000).optional(),
-        categoryName: z.string().default("General"),
-        basePrice: z.number(),
-        counterPrice: z.number().positive().optional(),
-        defaultUnit: z.enum(["piece", "meter", "roll", "box"]).default("piece"),
-        wholesalePrice: z.number().positive().optional(),
-        salesmanCommissionPerUnit: z.number().min(0).max(100).optional(),
-        purchaseCost: z.number().nonnegative().optional(),
-        wholesaleMinQty: z.number().int().positive().optional(),
-        wholesaleOnly: z.boolean().optional(),
-        shippingWeightKg: z.number().positive().optional(),
-        compatibleModels: z.array(z.string()).optional(),
-        compatibleBrands: z.array(z.string()).optional(),
-        alternatePartNumbers: z.array(z.string()).optional(),
-        imageUrl: z.string().optional(), explodedViewUrl: z.string().optional(),
-        productImages: z.array(z.string()).optional(),
-        colorOptions: z.array(z.string()).optional(),
-        sizeOptions: z.array(z.string()).optional(),
-        stock: z.number().optional(), moq: z.number().optional(),
-      }))
-      .mutation(async ({ input }) => {
-        const { stock, moq, categoryName, productImages, colorOptions, sizeOptions, ...rest } = input;
-        // Find or create category by name
-        const categoryId = await db.findOrCreateCategory(categoryName);
-        const productData = {
-          ...rest,
-          categoryId,
-          basePrice: String(input.basePrice),
-          counterPrice: input.counterPrice ? String(input.counterPrice) : null,
-          wholesalePrice: input.wholesalePrice ? String(input.wholesalePrice) : null,
-         salesmanCommissionPerUnit: String(input.salesmanCommissionPerUnit || 0), 
-          purchaseCost: input.purchaseCost !== undefined ? String(input.purchaseCost) : null,
-          wholesaleMinQty: input.wholesaleMinQty || 1,
-          wholesaleOnly: input.wholesaleOnly || false,
-          compatibleModels: input.compatibleModels || null,
-          compatibleBrands: input.compatibleBrands || null,
-          alternatePartNumbers: input.alternatePartNumbers || null,
-          productImages: productImages || null,
-          colorOptions: colorOptions || null,
-          sizeOptions: sizeOptions || null,
-        };
-        await db.createProduct(productData);
-        const productResult = await db.getProductByPartNumber(input.partNumber);
-        if (productResult) {
-          await db.upsertInventory(productResult.id, {
-            quantityInStock: stock || 0,
-            minimumOrderQuantity: moq || 1,
-            reorderLevel: 10,
-          });
-        }
-        return { success: true };
-      }),
-
-    update: adminProcedure
-      .input(z.object({
-        id: z.number(),
-        data: z.object({
-          name: z.string().optional(), description: z.string().optional(),
-          keyFeatures: z.array(z.string()).optional(),
-          specifications: z.array(z.object({ name: z.string(), value: z.string() })).optional(),
-          seoMetaDescription: z.string().max(320).optional(),
-          seoKeywords: z.string().max(1000).optional(),
-          basePrice: z.number().optional(), counterPrice: z.number().positive().nullable().optional(), defaultUnit: z.enum(["piece", "meter", "roll", "box"]).optional(), wholesalePrice: z.number().positive().nullable().optional(), salesmanCommissionPerUnit: z.number().min(0).max(100).optional(), purchaseCost: z.number().nonnegative().nullable().optional(), wholesaleMinQty: z.number().int().positive().optional(), wholesaleOnly: z.boolean().optional(), shippingWeightKg: z.number().positive().optional(), isActive: z.boolean().optional(),
-          partNumber: z.string().optional(), categoryName: z.string().optional(),
-          imageUrl: z.string().optional(), productImages: z.array(z.string()).optional(),
-          colorOptions: z.array(z.string()).optional(),
-          sizeOptions: z.array(z.string()).optional(),
-          stock: z.number().optional(), moq: z.number().optional(),
-        }),
-      }))
-      .mutation(async ({ input }) => {
-        const { categoryName, stock, moq, productImages, colorOptions, sizeOptions, ...restData } = input.data;
-        const updateData: any = { ...restData };
-        if (updateData.basePrice) updateData.basePrice = String(updateData.basePrice);
-        if (updateData.counterPrice !== undefined && updateData.counterPrice !== null) updateData.counterPrice = String(updateData.counterPrice);
-        if (updateData.wholesalePrice !== undefined && updateData.wholesalePrice !== null) updateData.wholesalePrice = String(updateData.wholesalePrice);
-     if (updateData.salesmanCommissionPerUnit !== undefined) updateData.salesmanCommissionPerUnit = String(updateData.salesmanCommissionPerUnit);
-        if (updateData.purchaseCost !== undefined && updateData.purchaseCost !== null) updateData.purchaseCost = String(updateData.purchaseCost);
-        if (productImages) updateData.productImages = productImages;
-        if (colorOptions) updateData.colorOptions = colorOptions;
-        if (sizeOptions) updateData.sizeOptions = sizeOptions;
-        if (categoryName) {
-          updateData.categoryId = await db.findOrCreateCategory(categoryName);
-        }
-        await db.updateProduct(input.id, updateData);
-        // Update inventory if stock/moq provided
-        if (stock !== undefined || moq !== undefined) {
-          const invData: any = {};
-          if (stock !== undefined) invData.quantityInStock = stock;
-          if (moq !== undefined) invData.minimumOrderQuantity = moq;
-          await db.upsertInventory(input.id, invData);
-        }
-        return { success: true };
-      }),
-
-    delete: adminProcedure
-      .input(z.number())
-      .mutation(async ({ input }) => {
-        await db.deleteProduct(input);
-        return { success: true };
-      }),
-
-    adminList: adminProcedure
-      .input(z.object({ limit: z.number().default(100), offset: z.number().default(0) }))
-      .query(async ({ input }) => {
-        
-        const prods = await db.getAllProductsAdmin(input.limit, input.offset);
-        
-        // Attach inventory info to each product
-        const result = await Promise.all(prods.map(async (p) => {
-          const inv = await db.getInventoryByProductId(p.id);
-          const cat = await db.getCategoryById(p.categoryId);
-          return { ...p, inventory: inv, categoryName: cat?.name || "General" };
-        }));
-        return result;
-      }),
-  }),
-
-  // Image upload endpoint
-  upload: router({
-    image: adminProcedure
-      .input(z.object({ base64: z.string(), filename: z.string(), contentType: z.string() }))
-      .mutation(async ({ input }) => {
-        const buffer = Buffer.from(input.base64, 'base64');
-        const ext = input.filename.split('.').pop() || 'jpg';
-        const key = `products/${nanoid()}.${ext}`;
-        const { url } = await storagePut(key, buffer, input.contentType);
-        return { url };
-      }),
-  }),
-
-  cart: router({
-    list: protectedProcedure.query(async ({ ctx }) => {
-      const items = await db.getCartItems(ctx.user.id);
-      return await Promise.all(items.map(async (item) => {
-        const product = await db.getProductById(item.productId);
-        const inv = await db.getInventoryByProductId(item.productId);
-        return { ...item, product, inventory: inv };
-      }));
-    }),
-
-    add: protectedProcedure
-      .input(z.object({ productId: z.number(), quantity: z.number().min(1), selectedColor: z.string().optional(), selectedSize: z.string().optional() }))
-      .mutation(async ({ ctx, input }) => {
-        const product = await db.getProductById(input.productId);
-        if (!product) throw new TRPCError({ code: 'NOT_FOUND' });
-        return await db.addToCart(ctx.user.id, input.productId, input.quantity, Number(product.basePrice), input.selectedColor, input.selectedSize);
-      }),
-
-    updateQuantity: protectedProcedure
-      .input(z.object({ cartItemId: z.number(), quantity: z.number().min(1) }))
-      .mutation(async ({ input }) => {
-        await db.updateCartItemQuantity(input.cartItemId, input.quantity);
-        return { success: true };
-      }),
-
-    remove: protectedProcedure.input(z.number()).mutation(async ({ input }) => db.removeFromCart(input)),
-    clear: protectedProcedure.mutation(async ({ ctx }) => db.clearCart(ctx.user.id)),
-  }),
-
-  shipping: router({
-    quote: protectedProcedure
-      .input(z.object({ pincode: z.string().regex(/^\d{6}$/, "Enter a valid 6-digit pincode") }))
-      .query(async ({ ctx, input }) => {
-        const cartItems = await db.getCartItems(ctx.user.id);
-        if (cartItems.length === 0) {
-          throw new TRPCError({ code: "BAD_REQUEST", message: "Your cart is empty." });
-        }
-        const items = await Promise.all(cartItems.map(async item => ({
-          product: await db.getProductById(item.productId),
-          quantity: item.quantity,
-        })));
-        if (items.some(item => !item.product)) {
-          throw new TRPCError({ code: "BAD_REQUEST", message: "One of the products in your cart is unavailable." });
-        }
-        const total = items.reduce((sum, item) => sum + Number(item.product!.basePrice) * item.quantity, 0);
-        return getCheckoutShippingQuote(
-          input.pincode,
-          total,
-          items.map(item => ({ product: item.product!, quantity: item.quantity })),
-        );
-      }),
-  }),
-
-  payments: router({
-    config: protectedProcedure.query(() => getRazorpayPublicConfig()),
-
-    startRazorpay: protectedProcedure
-      .input(z.object({
-        shippingAddress: z.string().min(10),
-        shippingPincode: z.string().regex(/^\d{6}$/, "Enter a valid 6-digit pincode"),
-        customerPhone: z.string().min(8).max(20),
-      }))
-      .mutation(async ({ ctx, input }) => {
-        const prepared = await prepareOrderFromCart(ctx.user.id, input.shippingPincode);
-        const orderNumber = `ORD-${Date.now()}`;
-
-        try {
-          const razorpayOrder = await createRazorpayOrder({
-            amountPaise: Math.round(prepared.totalAmount * 100),
-            receipt: `pe_${ctx.user.id}_${Date.now()}`.slice(0, 40),
-            // This is a payment request only. The customer order is deliberately
-            // not written to our database until Razorpay confirms a capture.
-            notes: { user_id: String(ctx.user.id), order_number: orderNumber, website: "patelspares.com" },
-          });
-          if (typeof razorpayOrder?.id !== "string") {
-            throw new Error("Razorpay did not return an order ID.");
-          }
-          return {
-            keyId: getRazorpayPublicConfig().keyId,
-            razorpayOrderId: razorpayOrder.id,
-            orderNumber,
-            amount: Math.round(prepared.totalAmount * 100),
-            currency: "INR" as const,
-          };
-        } catch (error: any) {
-          throw new TRPCError({
-            code: "BAD_GATEWAY",
-            message: error?.message || "Online payment could not be started. Please try again.",
-          });
-        }
-      }),
-
-    verifyRazorpay: protectedProcedure
-      .input(z.object({
-        razorpayOrderId: z.string().min(1),
-        razorpayPaymentId: z.string().min(1),
-        razorpaySignature: z.string().min(1),
-        shippingAddress: z.string().min(10),
-        shippingPincode: z.string().regex(/^\d{6}$/, "Enter a valid 6-digit pincode"),
-        customerPhone: z.string().trim().min(8).max(20),
-        whatsappOptIn: z.boolean().default(false),
-      }))
-      .mutation(async ({ ctx, input }) => {
-        const alreadyUsed = await db.getOrderByRazorpayPaymentId(input.razorpayPaymentId);
-        if (alreadyUsed) {
-          return { orderNumber: alreadyUsed.orderNumber, totalAmount: Number(alreadyUsed.totalAmount), orderId: alreadyUsed.id };
-        }
-        if (!verifyRazorpaySignature(input)) {
-          throw new TRPCError({ code: "BAD_REQUEST", message: "Payment verification failed. No order was placed." });
-        }
-
-        // Rebuild the cart and shipping total on the server. Browser-provided
-        // prices are never used for either payment verification or the order.
-        const prepared = await prepareOrderFromCart(ctx.user.id, input.shippingPincode);
-        const expectedAmount = Math.round(prepared.totalAmount * 100);
-        let payment = await fetchRazorpayPayment(input.razorpayPaymentId);
-        // Capture immediately if the Razorpay dashboard is not configured for
-        // automatic capture. This prevents a genuine authorised payment from
-        // being auto-refunded later.
-        if (payment?.status === "authorized") {
-          payment = await captureRazorpayPayment(input.razorpayPaymentId, expectedAmount);
-        }
-        if (
-          payment?.order_id !== input.razorpayOrderId ||
-          Number(payment?.amount) !== expectedAmount ||
-          payment?.currency !== "INR" ||
-          payment?.status !== "captured"
-        ) {
-          throw new TRPCError({
-            code: "BAD_REQUEST",
-            message: "Payment is not captured yet. Please wait a moment and try again.",
-          });
-        }
-
-        // The first database write for an online order happens only after the
-        // payment is captured and independently verified with Razorpay.
-        const orderNumber = `ORD-${Date.now()}`;
-        const razorpayFee = Number.isFinite(Number(payment?.fee)) && Number(payment.fee) >= 0
-          ? String(Number(payment.fee) / 100)
-          : null;
-        const orderId = await db.createOrder({
-          orderNumber,
-          userId: ctx.user.id,
-          totalAmount: String(prepared.totalAmount),
-          gstAmount: "0",
-          shippingCost: String(prepared.shippingQuote.shippingCost),
-          shippingAddress: input.shippingAddress,
-          shippingMethod: prepared.shippingQuote.deliveryMethod,
-          paymentMethod: "razorpay",
-          paymentStatus: "completed",
-          razorpayOrderId: input.razorpayOrderId,
-          razorpayPaymentId: input.razorpayPaymentId,
-          razorpayFee,
-          orderStatus: "pending",
-          notes: "Online payment captured by Razorpay",
-        });
-        if (!orderId) {
-          throw new TRPCError({ code: "INTERNAL_SERVER_ERROR", message: "Payment was captured but the order could not be saved. Please contact us with your payment ID." });
-        }
-        await db.addOrderItems(orderId, prepared.orderItemsData);
-        await db.clearCart(ctx.user.id);
-
-        // Only message customers who explicitly opted in at checkout. WhatsApp
-        // setup failures must never affect a payment that has already cleared.
-        if (input.whatsappOptIn) Promise.resolve().then(async () => {
-          const user = await db.getUserById(ctx.user.id);
-          const items = await db.getOrderItems(orderId);
-          const invoiceItems = await Promise.all(items.map(async item => {
-            const product = await db.getProductById(item.productId);
-            return { name: product?.name || `Product #${item.productId}`, quantity: item.quantity, price: Number(item.unitPrice), total: Number(item.totalPrice) };
-          }));
-          const pdf = await generateInvoicePDF({
-            orderId,
-            orderNumber,
-            customerName: user?.name || "Valued Customer",
-            customerEmail: user?.email || "",
-            customerPhone: input.customerPhone,
-            shippingAddress: input.shippingAddress,
-            items: invoiceItems,
-            subtotal: prepared.subtotal,
-            tax: 0,
-            total: prepared.totalAmount,
-            orderDate: new Date(),
-            paymentMethod: "Online payment",
-            orderStatus: "Payment completed",
-          });
-          const result = await sendWhatsAppInvoice({ customerPhone: input.customerPhone, customerName: user?.name || "Customer", invoiceNumber: orderNumber, totalAmount: prepared.totalAmount, pdf });
-          if (!result.sent) console.warn(`WhatsApp invoice for ${orderNumber} was not sent: ${result.reason}`);
-        }).catch(error => console.error("Failed to prepare online WhatsApp invoice:", error));
-
-        return { orderNumber, totalAmount: prepared.totalAmount, orderId };
-      }),
-  }),
-
-  returns: router({
-    listForOrder: protectedProcedure
-      .input(z.number().int().positive())
-      .query(async ({ ctx, input: orderId }) => {
-        const order = await db.getOrderById(orderId);
-        if (!order || (order.userId !== ctx.user.id && ctx.user.role !== "admin")) {
-          throw new TRPCError({ code: "NOT_FOUND", message: "Order not found." });
-        }
-        return db.getReturnRequestsByOrderId(orderId);
-      }),
-
-    create: protectedProcedure
-      .input(z.object({ orderId: z.number().int().positive(), reason: z.string().trim().min(10, "Please enter at least 10 characters.").max(1000) }))
-      .mutation(async ({ ctx, input }) => {
-        const order = await db.getOrderById(input.orderId);
-        if (!order || order.userId !== ctx.user.id) {
-          throw new TRPCError({ code: "NOT_FOUND", message: "Order not found." });
-        }
-        if (order.orderStatus !== "delivered") {
-          throw new TRPCError({ code: "BAD_REQUEST", message: "A return can be requested only after delivery." });
-        }
-        const deliveredAt = order.deliveredAt ? new Date(order.deliveredAt).getTime() : NaN;
-        const returnDeadline = deliveredAt + 48 * 60 * 60 * 1000;
-        if (!Number.isFinite(deliveredAt) || Date.now() > returnDeadline) {
-          throw new TRPCError({ code: "BAD_REQUEST", message: "The 48-hour return request period for this order has ended." });
-        }
-        const existing = await db.getReturnRequestsByOrderId(order.id);
-        if (existing.some(request => request.status === "requested" || request.status === "approved")) {
-          throw new TRPCError({ code: "CONFLICT", message: "A return request for this order is already under review." });
-        }
-        const id = await db.createReturnRequest({ orderId: order.id, userId: ctx.user.id, reason: input.reason });
-        return { id, success: true };
-      }),
-
-    getAll: adminProcedure.query(async () => {
-      const requests = await db.getAllReturnRequests();
-      return Promise.all(requests.map(async request => {
-        const order = await db.getOrderById(request.orderId);
-        const customer = await db.getUserById(request.userId);
-        return { ...request, orderNumber: order?.orderNumber || `Order #${request.orderId}`, customerName: customer?.name || customer?.email || "Unknown" };
-      }));
-    }),
-
-    update: adminProcedure
-      .input(z.object({ id: z.number().int().positive(), status: z.enum(["requested", "approved", "rejected", "completed"]), adminNote: z.string().trim().max(1000).optional() }))
-      .mutation(async ({ input }) => {
-        await db.updateReturnRequest(input);
-        return { success: true };
-      }),
-  }),
-
-  wholesaleOrders: router({
-    catalogue: publicProcedure.query(() => db.getWholesaleCatalogueProducts()),
-
-    create: publicProcedure
-      .input(z.object({
-        shopName: z.string().trim().max(255).optional(),
-        customerName: z.string().trim().min(2).max(255),
-        customerPhone: z.string().trim().regex(/^[0-9+\-\s()]{8,20}$/, "Enter a valid mobile number"),
-        shippingAddress: z.string().trim().min(10).max(2000),
-        items: z.array(z.object({
-          productId: z.number().int().positive(),
-          quantity: z.number().int().positive(),
-        })).min(1),
-      }))
-      .mutation(async ({ input }) => {
-        let totalAmount = 0;
-        const orderItemsData: Array<{
-          productId: number;
-          quantity: number;
-          unitPrice: string;
-          totalPrice: string;
-          purchaseCost?: string;
-        }> = [];
-
-        for (const line of input.items) {
-          const product = await db.getProductById(line.productId);
-          const inventory = await db.getInventoryByProductId(line.productId);
-          const wholesalePrice = Number(product?.wholesalePrice);
-          const minimumQuantity = product?.wholesaleMinQty || 1;
-
-          if (!product || !product.isActive || !Number.isFinite(wholesalePrice) || wholesalePrice <= 0) {
-            throw new TRPCError({ code: "BAD_REQUEST", message: "One selected product is no longer available at wholesale price." });
-          }
-          if (line.quantity < minimumQuantity) {
-            throw new TRPCError({ code: "BAD_REQUEST", message: `${product.name} minimum order is ${minimumQuantity}.` });
-          }
-          if ((inventory?.quantityInStock || 0) < line.quantity) {
-            throw new TRPCError({ code: "BAD_REQUEST", message: `${product.name} does not have enough stock right now.` });
-          }
-
-          const lineTotal = wholesalePrice * line.quantity;
-          totalAmount += lineTotal;
-          orderItemsData.push({
-            productId: product.id,
-            quantity: line.quantity,
-            unitPrice: String(wholesalePrice),
-            totalPrice: String(lineTotal),
-            purchaseCost: product.purchaseCost !== null && product.purchaseCost !== undefined
-              ? String(Number(product.purchaseCost))
-              : undefined,
-          });
-        }
-
-        const customer = await db.getOrCreateWholesaleCustomer({
-          name: input.customerName,
-          phone: input.customerPhone,
-          shopName: input.shopName,
-          shippingAddress: input.shippingAddress,
-        });
-        const orderNumber = `WHL-${Date.now()}`;
-        const orderId = await db.createOrder({
-          orderNumber,
-          userId: customer.id,
-          shopName: input.shopName || null,
-          customerName: input.customerName,
-          customerPhone: input.customerPhone,
-          totalAmount: String(totalAmount),
-          gstAmount: "0",
-          shippingCost: "0",
-          shippingAddress: input.shippingAddress,
-          shippingMethod: "wholesale_customer_catalogue",
-          paymentMethod: "credit",
-          paymentStatus: "pending",
-          orderStatus: "pending",
-          notes: "Customer wholesale order from catalogue",
-        });
-
-        if (!orderId) {
-          throw new TRPCError({ code: "INTERNAL_SERVER_ERROR", message: "Order could not be saved. Please try again." });
-        }
-        await db.addOrderItems(orderId, orderItemsData);
-        return { success: true, orderId, orderNumber, totalAmount };
-      }),
-  }),
-
-  wholesaleCatalogue: router({
-    products: adminProcedure.query(async () => {
-      const products = await db.getWholesaleCatalogueProducts();
-      // Catalogue never shows unavailable products to the customer.
-      return products.filter(product => product.inStock);
-    }),
-
-    generate: adminProcedure
-      .input(z.object({ categoryId: z.number().int().positive().nullable().default(null) }))
-      .mutation(async ({ input }) => {
-        const allProducts = await db.getWholesaleCatalogueProducts();
-        const products = allProducts.filter(product =>
-          product.inStock && (input.categoryId === null || product.categoryId === input.categoryId),
-        );
-        if (!products.length) {
-          throw new TRPCError({ code: "BAD_REQUEST", message: "Is category mein in-stock wholesale products nahi mile." });
-        }
-
-        const selectedCategory = input.categoryId === null
-          ? "All Wholesale Products"
-          : products[0]?.categoryName || "Wholesale Products";
-        const pdf = await generateWholesaleCataloguePDF({ title: selectedCategory, products });
-        const safeTitle = selectedCategory.replace(/[^a-z0-9]+/gi, "-").replace(/^-|-$/g, "") || "All-Products";
-        const fileName = `Patel-Electricals-Wholesale-Catalogue-${safeTitle}-${Date.now()}.pdf`;
-
-        try {
-          const { url } = await storagePut(`catalogues/${fileName}`, pdf, "application/pdf");
-          return { fileName, url, base64: null, productCount: products.length };
-        } catch (error) {
-          // A download should still work if object storage has a temporary issue.
-          console.warn("Wholesale catalogue could not be uploaded; returning it directly.", error);
-          return { fileName, url: null, base64: pdf.toString("base64"), productCount: products.length };
-        }
-      }),
-  }),
-
-  salesmanShops: router({
-    list: salesmanProcedure.query(() => db.getSalesmanShops()),
-    save: salesmanProcedure
-      .input(z.object({
-        id: z.number().int().positive().optional(),
-        shopName: z.string().trim().min(2).max(255),
-        customerName: z.string().trim().min(2).max(255),
-        customerPhone: z.string().trim().min(8).max(20),
-        shippingAddress: z.string().trim().min(10).max(2000),
-        notes: z.string().trim().max(1000).optional(),
-      }))
-      .mutation(({ ctx, input }) => db.saveSalesmanShop({ ...input, salesmanId: ctx.user.id })),
-    history: salesmanProcedure
-      .input(z.object({ shopId: z.number().int().positive() }))
-      .query(({ ctx, input }) => db.getSalesmanShopOrderHistory(input.shopId, ctx.user.id)),
-  }),
-
-  salesmanOrders: router({
-    products: salesmanProcedure.query(async () => {
-      // Use the staff catalog so wholesale-only products stay hidden from
-      // normal customers but are visible to a logged-in salesman.
-      const products = await db.getAllProductsAdmin(500, 0);
-      const inventory = await db.getAllInventory();
-      return Promise.all(products.map(async product => {
-        const category = await db.getCategoryById(product.categoryId);
-        return {
-        id: product.id,
-        name: product.name,
-        partNumber: product.partNumber,
-        imageUrl: product.imageUrl,
-        categoryName: category?.name || "General",
-        wholesalePrice: product.wholesalePrice,
-       salesmanCommissionPercent: product.salesmanCommissionPerUnit || "0",
-        wholesaleMinQty: product.wholesaleMinQty || 1,
-        quantityInStock: inventory.find(item => item.productId === product.id)?.quantityInStock || 0,
-        };
-      })).then(items => items.filter(product => product.wholesalePrice !== null && Number(product.wholesalePrice) > 0));
-    }),
-
-    create: salesmanProcedure
-      .input(z.object({
-        shopName: z.string().trim().min(2).max(255),
-        customerName: z.string().trim().min(2).max(255),
-        customerPhone: z.string().trim().min(8).max(20),
-        shippingAddress: z.string().trim().min(10).max(2000),
-        shopId: z.number().int().positive().optional(),
-        paymentMethod: z.enum(["upi", "bank_transfer", "card", "cod", "credit"]),
-        paymentStatus: z.enum(["pending", "completed"]).default("pending"),
-        notes: z.string().trim().max(1000).optional(),
-        items: z.array(z.object({ productId: z.number().int().positive(), quantity: z.number().int().positive() })).min(1),
-      }))
-      .mutation(async ({ ctx, input }) => {
-        let totalAmount = 0;
-       let commissionAmount = 0;
-const orderItemsData: Array<{ productId: number; quantity: number; unitPrice: string; totalPrice: string; purchaseCost?: string; salesmanCommissionPercent: string; salesmanCommissionPerUnit: string; salesmanCommissionAmount: string }> = [];
-        for (const line of input.items) {
-          const product = await db.getProductById(line.productId);
-          const inventory = await db.getInventoryByProductId(line.productId);
-          const wholesalePrice = Number(product?.wholesalePrice);
-          const minQty = product?.wholesaleMinQty || 1;
-          if (!product || !Number.isFinite(wholesalePrice) || wholesalePrice <= 0) {
-            throw new TRPCError({ code: "BAD_REQUEST", message: "A selected product has no wholesale price." });
-          }
-          if (line.quantity < minQty) {
-            throw new TRPCError({ code: "BAD_REQUEST", message: `${product.name} has a minimum wholesale quantity of ${minQty}.` });
-          }
-          if ((inventory?.quantityInStock || 0) < line.quantity) {
-            throw new TRPCError({ code: "BAD_REQUEST", message: `${product.name} does not have enough stock.` });
-          }
-         const lineTotal = wholesalePrice * line.quantity;
-const rawCommissionPercent = Number(product.salesmanCommissionPerUnit || 0);
-const commissionPercent = Number.isFinite(rawCommissionPercent) ? Math.min(100, Math.max(0, rawCommissionPercent)) : 0;
-const commissionPerUnit = wholesalePrice * (commissionPercent / 100);
-const lineCommission = commissionPerUnit * line.quantity;
-totalAmount += lineTotal;
-commissionAmount += lineCommission; 
-          orderItemsData.push({
-            productId: product.id,
-            quantity: line.quantity,
-            unitPrice: String(wholesalePrice),
-            totalPrice: String(lineTotal),
-            purchaseCost: product.purchaseCost !== null && product.purchaseCost !== undefined ? String(Number(product.purchaseCost)) : undefined,
-            salesmanCommissionPercent: String(commissionPercent),
-            salesmanCommissionPerUnit: String(commissionPerUnit),
-            salesmanCommissionAmount: String(lineCommission),
-          });
-        }
-        const orderNumber = `SLS-${Date.now()}`;
-        const savedShop = input.shopId
-          ? await db.getSalesmanShopById(input.shopId)
-          : await db.saveSalesmanShop({ ...input, salesmanId: ctx.user.id });
-        if (!savedShop) throw new TRPCError({ code: "NOT_FOUND", message: "Saved shop not found." });
-        const orderId = await db.createOrder({
-          orderNumber,
-          // The salesman is the authenticated operator. Shop details below are
-          // the actual buyer and do not create a customer website account.
-          userId: ctx.user.id,
-          shopName: savedShop.shopName,
-          customerName: savedShop.customerName,
-          customerPhone: savedShop.customerPhone,
-          salesmanShopId: savedShop.id,
-          createdBySalesRepId: ctx.user.id,
-          salesmanCommissionRate: null,
-          salesmanCommissionAmount: String(commissionAmount),
-          totalAmount: String(totalAmount), gstAmount: "0", shippingCost: "0",
-          shippingAddress: savedShop.shippingAddress, shippingMethod: "salesman_booking",
-          paymentMethod: input.paymentMethod, paymentStatus: input.paymentStatus,
-          orderStatus: "pending", notes: input.notes || savedShop.notes || "Salesman-booked wholesale order",
-        });
-        if (!orderId) throw new TRPCError({ code: "INTERNAL_SERVER_ERROR", message: "Order could not be saved." });
-        await db.addOrderItems(orderId, orderItemsData);
-        await db.markSalesmanShopBooked(savedShop.id, ctx.user.id);
-        return { success: true, orderId, orderNumber, totalAmount, shopId: savedShop.id };
-      }),
-  }),
-
-  salesman: router({
-    login: publicProcedure.input(z.object({ email: z.string().email(), password: z.string().min(1) })).mutation(async ({ input, ctx }) => {
-      const salesman = await db.authenticateSalesman(input.email, input.password);
-      if (!salesman) throw new TRPCError({ code: "UNAUTHORIZED", message: "Invalid salesman login details" });
-      const token = jwt.sign({ id: salesman.id, email: salesman.email, type: "salesman" }, process.env.JWT_SECRET || "secret", { expiresIn: "7d" });
-      ctx.res.cookie("customer_session", token, { ...getSessionCookieOptions(ctx.req), maxAge: 7 * 24 * 60 * 60 * 1000 });
-      return { success: true, name: salesman.name };
-    }),
-    logout: publicProcedure.mutation(({ ctx }) => { ctx.res.clearCookie("customer_session"); return { success: true }; }),
-    me: salesmanProcedure.query(({ ctx }) => ({ id: ctx.user.id, name: ctx.user.name, email: ctx.user.email })),
-    list: adminProcedure.query(() => db.getSalesmen()),
-    commissionReport: adminProcedure
-      .input(z.object({ days: z.number().int().min(1).max(3650).nullable().default(30) }))
-      .query(({ input }) => db.getSalesmanCommissionReport(input.days)),
-    // A salesman receives only the rows booked from their own login.  It is
-    // intentionally not an input so a salesman cannot inspect another staff
-    // member's sales or commission.
-    myCommissionOrders: salesmanProcedure.query(({ ctx }) =>
-      db.getSalesmanCommissionOrders({ salesmanId: ctx.user.id, days: null })
-    ),
-    commissionOrders: adminProcedure
-      .input(z.object({
-        salesmanId: z.number().int().positive().optional(),
-        days: z.number().int().min(1).max(3650).nullable().default(null),
-      }))
-      .query(({ input }) => db.getSalesmanCommissionOrders(input)),
-    markCommissionPaid: adminProcedure
-      .input(z.object({ orderId: z.number().int().positive() }))
-      .mutation(({ input }) => db.markSalesmanCommissionPaid(input.orderId)),
-    create: adminProcedure.input(z.object({ name: z.string().trim().min(2), email: z.string().email(), phone: z.string().trim().min(6).max(20).optional(), password: z.string().min(6), commissionRate: z.number().min(0).max(100).optional() })).mutation(async ({ input }) => {
-      try { const salesman = await db.createSalesman(input); return { success: true, salesmanId: salesman.id }; }
-      catch (error: any) { throw new TRPCError({ code: "BAD_REQUEST", message: error.message || "Could not create salesman" }); }
-    }),
-    updateCommissionRate: adminProcedure.input(z.object({ salesmanId: z.number().int().positive(), commissionRate: z.number().min(0).max(100) })).mutation(async ({ input }) => {
-      await db.updateSalesmanCommissionRate(input.salesmanId, input.commissionRate);
-      return { success: true };
-    }),
-  }),
-
-  counterBilling: router({
-    products: adminProcedure.query(() => db.getCounterBillingProducts()),
-    todaySummary: adminProcedure.query(() => db.getCounterSalesTodaySummary()),
-    dateSummary: adminProcedure
-      .input(z.object({ date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, "Select a valid date") }))
-      .query(({ input }) => db.getCounterSalesSummaryByDate(input.date)),
-    monthSummary: adminProcedure
-      .input(z.object({ month: z.string().regex(/^\d{4}-\d{2}$/, "Select a valid month") }))
-      .query(({ input }) => db.getCounterSalesSummaryByMonth(input.month)),
-    duePayments: adminProcedure
-      .input(z.object({ limit: z.number().int().min(1).max(200).default(100) }))
-      .query(({ input }) => db.getCounterSalesWithDue(input.limit)),
-    receivePayment: adminProcedure
-      .input(z.object({
-        billId: z.number().int().positive(),
-        amount: z.number().positive(),
-        paymentMethod: z.enum(["cash", "upi", "card", "bank_transfer", "credit"]),
-      }))
-      .mutation(async ({ input }) => {
-        try {
-          const bill = await db.receiveCounterSalePayment(input);
-          if (!bill) throw new Error("Payment could not be saved.");
-          return bill;
-        } catch (error: any) {
-          throw new TRPCError({ code: "BAD_REQUEST", message: error?.message || "Payment could not be saved." });
-        }
-      }),
-    recent: adminProcedure.input(z.object({ limit: z.number().int().min(1).max(100).default(30) })).query(({ input }) => db.getRecentCounterSales(input.limit)),
-    getBill: adminProcedure.input(z.object({ billId: z.number().int().positive() })).query(({ input }) => db.getCounterSaleById(input.billId)),
-    sendWhatsAppInvoice: adminProcedure
-      .input(z.object({ billId: z.number().int().positive() }))
-      .mutation(async ({ input }) => {
-        const bill = await db.getCounterSaleById(input.billId);
-        if (!bill) throw new TRPCError({ code: "NOT_FOUND", message: "Invoice was not found." });
-        if (!bill.customerPhone) throw new TRPCError({ code: "BAD_REQUEST", message: "Customer mobile number is required to send WhatsApp invoice." });
-        try {
-          const pdf = await generateInvoicePDF({
-            orderId: bill.id,
-            orderNumber: bill.billNumber,
-            customerName: bill.customerName || "Customer",
-            customerEmail: "",
-            customerPhone: bill.customerPhone,
-            shippingAddress: bill.customerAddress || "",
-            items: bill.items.map(item => ({ name: item.description, unit: item.unit, quantity: Number(item.quantity), price: Number(item.unitPrice), total: Number(item.totalPrice) })),
-            subtotal: Number(bill.totalAmount),
-            tax: 0,
-            total: Number(bill.totalAmount),
-            amountPaid: Number(bill.amountPaid),
-            balanceDue: Number(bill.balanceDue),
-            orderDate: new Date(bill.createdAt),
-            paymentMethod: bill.paymentMethod,
-            orderStatus: bill.paymentStatus,
-          });
-          const result = await sendWhatsAppInvoice({ customerPhone: bill.customerPhone, customerName: bill.customerName || "Customer", invoiceNumber: bill.billNumber, totalAmount: Number(bill.totalAmount), pdf });
-          if (!result.sent) throw new Error(result.reason);
-          return result;
-        } catch (error: any) {
-          throw new TRPCError({ code: "BAD_REQUEST", message: error?.message || "WhatsApp invoice could not be sent." });
-        }
-      }),
-    create: adminProcedure
-      .input(z.object({
-        saleType: z.enum(["counter", "repair", "site_work"]),
-        customerName: z.string().trim().max(255).optional(),
-        customerPhone: z.string().trim().max(20).optional(),
-        customerAddress: z.string().trim().max(2000).optional(),
-        customerEmail: z.string().trim().email().max(255).optional(),
-        workDescription: z.string().trim().max(2000).optional(),
-        deliveryDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
-        quotationNumber: z.string().trim().max(100).optional(),
-        paymentMethod: z.enum(["cash", "upi", "card", "bank_transfer", "credit"]),
-        amountPaid: z.number().nonnegative(),
-        showDiscount: z.boolean().default(false),
-        notes: z.string().trim().max(2000).optional(),
-        items: z.array(z.object({
-          productId: z.number().int().positive().nullable().optional(),
-          sourceType: z.enum(["shop_stock", "outside_material", "repair_labour", "fitting_charge"]),
-          description: z.string().trim().max(500).optional(),
-          unit: z.string().trim().min(1).max(30).default("piece"),
-          quantity: z.number().int().positive(),
-          unitPrice: z.number().nonnegative(),
-          listedRate: z.number().nonnegative().optional(),
-          purchaseCost: z.number().nonnegative().optional(),
-        })).min(1),
-      }))
-      .mutation(async ({ ctx, input }) => {
-        const preparedItems: Array<{
-          productId?: number | null;
-          sourceType: "shop_stock" | "outside_material" | "repair_labour" | "fitting_charge";
-          description: string;
-          unit: string;
-          quantity: number;
-          listedRate: number;
-          unitPrice: number;
-          purchaseCost: number;
-        }> = [];
-
-        for (const item of input.items) {
-          if (item.sourceType === "shop_stock") {
-            if (!item.productId) throw new TRPCError({ code: "BAD_REQUEST", message: "Select a shop product." });
-            const product = await db.getProductById(item.productId);
-            const stock = await db.getInventoryByProductId(item.productId);
-            if (!product || !product.isActive) throw new TRPCError({ code: "NOT_FOUND", message: "Selected product is unavailable." });
-            if (!stock || stock.quantityInStock < item.quantity) {
-              throw new TRPCError({ code: "BAD_REQUEST", message: `${product.name} has insufficient stock.` });
-            }
-            const normalRate = Number(product.counterPrice ?? product.basePrice);
-            preparedItems.push({
-              productId: product.id,
-              sourceType: "shop_stock",
-              description: product.name,
-              unit: item.unit,
-              quantity: item.quantity,
-              listedRate: normalRate,
-              unitPrice: item.unitPrice,
-              purchaseCost: Number(product.purchaseCost || 0),
-            });
-            continue;
-          }
-
-          if (!item.description) throw new TRPCError({ code: "BAD_REQUEST", message: "Enter the item or work description." });
-          preparedItems.push({
-            productId: null,
-            sourceType: item.sourceType,
-            description: item.description,
-            unit: item.unit,
-            quantity: item.quantity,
-            listedRate: item.listedRate ?? item.unitPrice,
-            unitPrice: item.unitPrice,
-            purchaseCost: item.purchaseCost ?? 0,
-          });
-        }
-
-        const expectedTotal = preparedItems.reduce((sum, item) => sum + item.unitPrice * item.quantity, 0);
-        if (input.amountPaid > expectedTotal) {
-          throw new TRPCError({ code: "BAD_REQUEST", message: "Received amount cannot be more than the bill total." });
-        }
-        const bill = await db.createCounterSale({
-          billNumber: await db.getNextCounterBillNumber(Boolean(input.notes?.startsWith("[quick-stock-sale]"))),
-          saleType: input.saleType,
-          customerName: input.customerName,
-          customerPhone: input.customerPhone,
-          customerAddress: input.customerAddress,
-          customerEmail: input.customerEmail,
-          workDescription: input.workDescription,
-          deliveryDate: input.deliveryDate,
-          quotationNumber: input.quotationNumber,
-          paymentMethod: input.paymentMethod,
-          amountPaid: input.amountPaid,
-          showDiscount: input.showDiscount,
-          notes: input.notes,
-          createdByUserId: ctx.user.id,
-          items: preparedItems,
-        });
-        if (!bill) throw new TRPCError({ code: "INTERNAL_SERVER_ERROR", message: "Bill could not be saved." });
-        return bill;
-      }),
-    update: adminProcedure
-      .input(z.object({
-        billId: z.number().int().positive(),
-        saleType: z.enum(["counter", "repair", "site_work"]),
-        customerName: z.string().trim().max(255).optional(),
-        customerPhone: z.string().trim().max(20).optional(),
-        customerAddress: z.string().trim().max(2000).optional(),
-        customerEmail: z.string().trim().email().max(255).optional(),
-        workDescription: z.string().trim().max(2000).optional(),
-        deliveryDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
-        quotationNumber: z.string().trim().max(100).optional(),
-        paymentMethod: z.enum(["cash", "upi", "card", "bank_transfer", "credit"]),
-        amountPaid: z.number().nonnegative(),
-        showDiscount: z.boolean().default(false),
-        notes: z.string().trim().max(2000).optional(),
-        items: z.array(z.object({
-          productId: z.number().int().positive().nullable().optional(),
-          sourceType: z.enum(["shop_stock", "outside_material", "repair_labour", "fitting_charge"]),
-          description: z.string().trim().max(500).optional(),
-          unit: z.string().trim().min(1).max(30).default("piece"),
-          quantity: z.number().int().positive(),
-          unitPrice: z.number().nonnegative(),
-          listedRate: z.number().nonnegative().optional(),
-          purchaseCost: z.number().nonnegative().optional(),
-        })).min(1),
-      }))
-      .mutation(async ({ ctx, input }) => {
-        const preparedItems: Array<{
-          productId?: number | null;
-          sourceType: "shop_stock" | "outside_material" | "repair_labour" | "fitting_charge";
-          description: string;
-          unit: string;
-          quantity: number;
-          listedRate: number;
-          unitPrice: number;
-          purchaseCost: number;
-        }> = [];
-        for (const item of input.items) {
-          if (item.sourceType === "shop_stock") {
-            if (!item.productId) throw new TRPCError({ code: "BAD_REQUEST", message: "Select a shop product." });
-            const product = await db.getProductById(item.productId);
-            if (!product || !product.isActive) throw new TRPCError({ code: "NOT_FOUND", message: "Selected product is unavailable." });
-            preparedItems.push({
-              productId: product.id,
-              sourceType: "shop_stock",
-              description: product.name,
-              unit: item.unit,
-              quantity: item.quantity,
-              listedRate: item.listedRate ?? Number(product.counterPrice ?? product.basePrice),
-              unitPrice: item.unitPrice,
-              purchaseCost: item.purchaseCost ?? Number(product.purchaseCost || 0),
-            });
-            continue;
-          }
-          if (!item.description) throw new TRPCError({ code: "BAD_REQUEST", message: "Enter the item or work description." });
-          preparedItems.push({
-            productId: null,
-            sourceType: item.sourceType,
-            description: item.description,
-            unit: item.unit,
-            quantity: item.quantity,
-            listedRate: item.listedRate ?? item.unitPrice,
-            unitPrice: item.unitPrice,
-            purchaseCost: item.purchaseCost ?? 0,
-          });
-        }
-        const expectedTotal = preparedItems.reduce((sum, item) => sum + item.unitPrice * item.quantity, 0);
-        if (input.amountPaid > expectedTotal) throw new TRPCError({ code: "BAD_REQUEST", message: "Received amount cannot be more than the bill total." });
-        try {
-          const bill = await db.updateCounterSale(input.billId, {
-            saleType: input.saleType,
-            customerName: input.customerName,
-            customerPhone: input.customerPhone,
-            customerAddress: input.customerAddress,
-            customerEmail: input.customerEmail,
-            workDescription: input.workDescription,
-            deliveryDate: input.deliveryDate,
-            quotationNumber: input.quotationNumber,
-            paymentMethod: input.paymentMethod,
-            amountPaid: input.amountPaid,
-            showDiscount: input.showDiscount,
-            notes: input.notes,
-            createdByUserId: ctx.user.id,
-            items: preparedItems,
-          });
-          if (!bill) throw new Error("Bill could not be updated.");
-          return bill;
-        } catch (error: any) {
-          throw new TRPCError({ code: "BAD_REQUEST", message: error?.message || "Bill could not be updated." });
-        }
-      }),
-    delete: adminProcedure
-      .input(z.object({ billId: z.number().int().positive() }))
-      .mutation(async ({ ctx, input }) => {
-        try {
-          const deleted = await db.deleteCounterSale(input.billId, ctx.user.id);
-          return { success: true, ...deleted };
-        } catch (error: any) {
-          throw new TRPCError({ code: "BAD_REQUEST", message: error?.message || "Bill could not be deleted." });
-        }
-      }),
-  }),
-
-  orders: router({
-    list: protectedProcedure.query(async ({ ctx }) => {
-  return db.getOrdersByUserId(ctx.user.id);
-}),
-
-    getById: protectedProcedure.input(z.number()).query(async ({ ctx, input }) => {
-      const order = await db.getOrderById(input);
-      if (!order) throw new TRPCError({ code: 'NOT_FOUND' });
-      if (order.userId !== ctx.user.id && ctx.user.role !== 'admin') {
-        throw new TRPCError({ code: 'NOT_FOUND' });
-      }
-      const items = await db.getOrderItems(input);
-      // Attach product info to each item
-      const itemsWithProduct = await Promise.all(items.map(async (item) => {
-        const product = await db.getProductById(item.productId);
-        return { ...item, product };
-      }));
-      return { order, items: itemsWithProduct };
-    }),
-
-    create: protectedProcedure
-      .input(z.object({
-        shippingAddress: z.string(),
-        paymentMethod: z.enum(['upi', 'bank_transfer', 'card', 'cod', 'razorpay', 'credit']),
-        shippingPincode: z.string().optional(),
-        shippingCost: z.number().optional().default(0),
-        customerPhone: z.string().optional(),
-        whatsappOptIn: z.boolean().default(false),
-      }))
-      .mutation(async ({ ctx, input }) => {
-
-        if (input.paymentMethod !== "cod") {
-          throw new TRPCError({ code: "BAD_REQUEST", message: "Use the secure online-payment flow for prepaid orders." });
-        }
-
-        const cartItemsList = await db.getCartItems(ctx.user.id);
-        if (cartItemsList.length === 0) throw new TRPCError({ code: 'BAD_REQUEST', message: 'Cart is empty' });
-
-        let totalAmount = 0;
-        const orderItemsData = [];
-        const shippingItems: ShippingCartItem[] = [];
-        for (const item of cartItemsList) {
-          const product = await db.getProductById(item.productId);
-          if (!product) continue;
-          const inventory = await db.getInventoryByProductId(item.productId);
-          const availableStock = inventory?.quantityInStock || 0;
-          if (availableStock < item.quantity) {
-            throw new TRPCError({ code: 'BAD_REQUEST', message: `${product.name} has only ${availableStock} units available, but you requested ${item.quantity}` });
-          }
-          const itemTotal = Number(product.basePrice) * item.quantity;
-          totalAmount += itemTotal;
-          orderItemsData.push({
-            productId: item.productId,
-            quantity: item.quantity,
-            unitPrice: String(Number(product.basePrice)),
-            totalPrice: String(itemTotal),
-            purchaseCost: product.purchaseCost !== null && product.purchaseCost !== undefined ? String(Number(product.purchaseCost)) : undefined,
-            selectedColor: item.selectedColor || undefined,
-            selectedSize: item.selectedSize || undefined,
-          });
-          shippingItems.push({ product, quantity: item.quantity });
-        }
-
-        // Calculate shipping on the server so a browser cannot change the charge.
-        const customerPincode = input.shippingPincode || "";
-        if (!/^\d{6}$/.test(customerPincode)) {
-          throw new TRPCError({ code: 'BAD_REQUEST', message: 'A valid 6-digit pincode is required.' });
-        }
-        const shippingQuote = await getCheckoutShippingQuote(customerPincode, totalAmount, shippingItems);
-        if (!shippingQuote.available) {
-          throw new TRPCError({ code: 'BAD_REQUEST', message: shippingQuote.message || 'Delivery is not available for this pincode.' });
-        }
-        if (shippingQuote.deliveryMethod !== "local_delivery") {
-          throw new TRPCError({
-            code: "BAD_REQUEST",
-            message: "Cash on Delivery is available only for local Surat delivery. Please pay online for this pincode.",
-          });
-        }
-        const calculatedShippingCost = shippingQuote.shippingCost;
-
-        const orderNumber = `ORD-${Date.now()}`;
-
-        // Create order with PENDING status - admin must confirm.
-        const orderId = await db.createOrder({
-          orderNumber,
-          userId: ctx.user.id,
-          totalAmount: String(totalAmount + calculatedShippingCost),
-          gstAmount: String(0),
-          shippingCost: String(calculatedShippingCost),
-          shippingAddress: input.shippingAddress,
-          shippingMethod: shippingQuote.deliveryMethod,
-          paymentMethod: input.paymentMethod,
-          paymentStatus: "pending",
-          orderStatus: "pending",
-          notes: null,
-        });
-        // Update totalAmount in return to include shipping
-        const finalTotal = totalAmount + calculatedShippingCost;
-
-        // Add order items
-        if (orderId) {
-          await db.addOrderItems(orderId, orderItemsData);
-        }
-
-        await db.clearCart(ctx.user.id);
-
-        // Send a PDF bill only when the customer opted in. Meta requires an
-        // approved template for business-initiated messages.
-        if (input.whatsappOptIn && input.customerPhone && orderId) {
-          Promise.resolve().then(async () => {
-            const user = await db.getUserById(ctx.user.id);
-            const items = await db.getOrderItems(orderId);
-            const invoiceItems = await Promise.all(items.map(async item => {
-              const product = await db.getProductById(item.productId);
-              return { name: product?.name || `Product #${item.productId}`, quantity: item.quantity, price: Number(item.unitPrice), total: Number(item.totalPrice) };
-            }));
-            const pdf = await generateInvoicePDF({
-              orderId,
-              orderNumber,
-              customerName: user?.name || "Valued Customer",
-              customerEmail: user?.email || "",
-              customerPhone: input.customerPhone!,
-              shippingAddress: input.shippingAddress,
-              items: invoiceItems,
-              subtotal: totalAmount,
-              tax: 0,
-              total: finalTotal,
-              orderDate: new Date(),
-              paymentMethod: "Cash on delivery",
-              orderStatus: "Order placed - payment due",
-            });
-            const result = await sendWhatsAppInvoice({ customerPhone: input.customerPhone!, customerName: user?.name || "Customer", invoiceNumber: orderNumber, totalAmount: finalTotal, pdf });
-            if (!result.sent) console.warn(`WhatsApp invoice for ${orderNumber} was not sent: ${result.reason}`);
-          }).catch(error => console.error("Failed to prepare COD WhatsApp invoice:", error));
-        }
-        return { orderNumber, totalAmount: finalTotal, orderId };
-      }),
-
-    getAllOrders: adminProcedure
-      .input(z.object({ limit: z.number().default(50), offset: z.number().default(0) }))
-      .query(async ({ input }) => {
-        const ordersList = await db.getAllOrders(input.limit, input.offset);
-        const result = await Promise.all(ordersList.map(async (order) => {
-          const user = await db.getUserById(order.userId);
-          const items = await db.getOrderItems(order.id);
-          const itemsWithProduct = await Promise.all(items.map(async (item) => {
-            const product = await db.getProductById(item.productId);
-            return { ...item, productName: product?.name, partNumber: product?.partNumber, productImage: product?.imageUrl, basePrice: product?.basePrice };
-          }));
-          const salesman = order.createdBySalesRepId ? await db.getUserById(order.createdBySalesRepId) : null;
-          return { ...order, userName: order.customerName || user?.name || user?.email || 'Unknown', salesmanName: salesman?.name || null, items: itemsWithProduct };
-        }));
-        return result;
-      }),
-
-    updateStatus: adminProcedure
-      .input(z.object({
-        orderId: z.number(),
-        status: z.enum(['pending', 'confirmed', 'processing', 'shipped', 'delivered', 'cancelled']),
-        trackingNumber: z.string().optional(),
-      }))
-      .mutation(async ({ input }) => {
-        await db.updateOrderStatus(input.orderId, input.status, input.trackingNumber);
-        
-        // Automatically deduct inventory when order is confirmed or delivered
-        if (input.status === 'confirmed' || input.status === 'delivered') {
-          await db.deductInventoryForOrder(input.orderId);
-        }
-        
-        // Restore inventory when order is cancelled
-        if (input.status === 'cancelled') {
-          await db.restoreInventoryForOrder(input.orderId);
-        }
-        
-        // Send WhatsApp tracking update
-        const order = await db.getOrderById(input.orderId);
-        if (order) {
-          const user = await db.getUserById(order.userId);
-          const phoneNumber = user?.businessPhone || "918780657095";
-          if (phoneNumber) {
-            sendOrderTrackingWhatsApp({
-              customerPhone: phoneNumber,
-              customerName: user?.name || "Valued Customer",
-              orderId: String(input.orderId),
-              orderNumber: order.orderNumber,
-              status: input.status,
-              trackingNumber: input.trackingNumber,
-              estimatedDelivery: input.status === 'shipped' ? new Date(Date.now() + 5 * 24 * 60 * 60 * 1000).toLocaleDateString('en-IN') : undefined,
-            }).catch((err) => console.error("Failed to send WhatsApp tracking update:", err));
-          }
-        }
-        
-        return { success: true };
-      }),
-
-    generateInvoice: protectedProcedure
-      .input(z.number())
-      .mutation(async ({ ctx, input: orderId }) => {
-        const order = await db.getOrderById(orderId);
-        if (!order) throw new TRPCError({ code: 'NOT_FOUND', message: 'Order not found' });
-        if (order.userId !== ctx.user.id && ctx.user.role !== 'admin') {
-          throw new TRPCError({ code: 'FORBIDDEN', message: 'You do not have access to this order' });
-        }
-
-        const items = await db.getOrderItems(orderId);
-        const itemsWithProduct = await Promise.all(items.map(async (item) => {
-          const product = await db.getProductById(item.productId);
-          return {
-            name: product?.name || 'Unknown Product',
-            quantity: item.quantity,
-            price: Number(item.unitPrice),
-            total: Number(item.totalPrice),
-          };
-        }));
-
-        const user = await db.getUserById(order.userId);
-        const subtotal = itemsWithProduct.reduce((sum, item) => sum + item.total, 0);
-        const tax = 0;
-        const total = subtotal + tax + Number(order.shippingCost);
-
-        const invoiceData = {
-          orderId,
-          orderNumber: order.orderNumber,
-          customerName: user?.name || 'Customer',
-          customerEmail: user?.email || 'N/A',
-          customerPhone: user?.businessPhone || 'N/A',
-          shippingAddress: order.shippingAddress,
-          items: itemsWithProduct,
-          subtotal,
-          tax,
-          total,
-          orderDate: new Date(order.createdAt),
-          paymentMethod: order.paymentMethod,
-          orderStatus: order.orderStatus,
-        };
-
-        const pdfBuffer = await generateInvoicePDF(invoiceData);
-        const timestamp = Date.now();
-        const fileName = `Invoice-${order.orderNumber}-${timestamp}.pdf`;
-        const { url } = await storagePut(fileName, pdfBuffer, 'application/pdf');
-
-        return { url, fileName };
-      }),
-
-    generateShippingLabel: adminProcedure
-      .input(z.number())
-      .mutation(async ({ input: orderId }) => {
-        const order = await db.getOrderById(orderId);
-        if (!order) throw new TRPCError({ code: 'NOT_FOUND', message: 'Order not found' });
-
-        const items = await db.getOrderItems(orderId);
-        const itemsWithProduct = await Promise.all(items.map(async (item) => {
-          const product = await db.getProductById(item.productId);
-          return {
-            name: product?.name || 'Unknown Product',
-            quantity: item.quantity,
-            partNumber: product?.partNumber,
-          };
-        }));
-
-        const user = await db.getUserById(order.userId);
-        
-        // Parse address properly - format: "Street, City, State - Zip"
-        const addressParts = order.shippingAddress.split(',');
-        const streetAddress = addressParts[0]?.trim() || 'N/A';
-        const city = addressParts[1]?.trim() || 'N/A';
-        const stateZip = addressParts[2]?.trim() || '';
-        const [state, zip] = stateZip.split('-').map(s => s.trim());
-
-        const labelData = {
-          orderId,
-          orderNumber: order.orderNumber,
-          customerName: user?.name || 'Customer',
-          customerPhone: user?.businessPhone || 'N/A',
-          shippingAddress: streetAddress,
-          shippingCity: city,
-          shippingState: state || 'N/A',
-          shippingZip: zip || 'N/A',
-          items: itemsWithProduct,
-          totalAmount: String(order.totalAmount),
-          shopName: 'Patel Electricals',
-          shopPhone: '8780657095',
-          shopEmail: 'burhanghiya26@gmail.com',
-          shopAddress: 'Udhana Asha Nagar, Surat - 394210',
-        };
-
-        const pdfBuffer = await generateShippingLabel(labelData);
-        const timestamp = Date.now();
-        const fileName = `ShippingLabel-${order.orderNumber}-${timestamp}.pdf`;
-        const { url } = await storagePut(fileName, pdfBuffer, 'application/pdf');
-
-        return { url, fileName };
-      }),
-  }),
-
-  quotations: router({
-    list: protectedProcedure.query(async ({ ctx }) => db.getQuotationsByUserId(ctx.user.id)),
-
-    getById: protectedProcedure.input(z.number()).query(async ({ ctx, input }) => {
-      const quotation = await db.getQuotationById(input);
-      if (!quotation) throw new TRPCError({ code: 'NOT_FOUND' });
-      if (quotation.userId !== ctx.user.id && ctx.user.role !== 'admin') throw new TRPCError({ code: 'NOT_FOUND' });
-      return quotation;
-    }),
-
-    create: publicProcedure
-      .input(z.object({
-        items: z.array(z.object({ productId: z.number(), quantity: z.number(), requestedPrice: z.number().optional() })),
-        notes: z.string().optional(),
-        customerEmail: z.string().email().optional(),
-        customerPhone: z.string().optional(),
-        customerName: z.string().optional(),
-      }))
-      .mutation(async ({ ctx, input }) => {
-        // Get userId from customer_session cookie OR admin session
-        let userId: number | null = null;
-        
-        // Try customer_session cookie first
-        const customerToken = getCookie(ctx.req, 'customer_session');
-        if (customerToken) {
-          try {
-            const decoded = jwt.verify(customerToken, process.env.JWT_SECRET || 'secret') as { id: number };
-            userId = decoded.id;
-          } catch {}
-        }
-        
-        // Try admin/protected user
-        if (!userId && ctx.user) {
-          userId = ctx.user.id;
-        }
-        
-        // If still no user, create/find guest user from email
-        if (!userId && input.customerEmail) {
-          let user = await db.getUserByEmail(input.customerEmail);
-          if (!user) {
-            const guestOpenId = `guest_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`;
-            await db.upsertUser({
-              openId: guestOpenId,
-              email: input.customerEmail,
-              name: input.customerName || input.customerEmail.split('@')[0],
-              loginMethod: 'guest',
-              businessPhone: input.customerPhone,
-            });
-            user = await db.getUserByEmail(input.customerEmail);
-          }
-          if (user) userId = user.id;
-        }
-        
-        if (!userId) throw new TRPCError({ code: 'UNAUTHORIZED', message: 'Please login to request a quotation' });
-        
-        let totalAmount = 0;
-        for (const item of input.items) {
-          const product = await db.getProductById(item.productId);
-          if (product) totalAmount += Number(product.basePrice) * item.quantity;
-        }
-        const quotationNumber = `QT-${Date.now()}`;
-        await db.createQuotation({
-          quotationNumber, userId,
-          items: JSON.stringify(input.items), totalAmount: String(totalAmount),
-          status: 'pending',
-          adminNotes: input.notes || null,
-        });
-        return { quotationNumber };
-      }),
-
-    getAllQuotations: adminProcedure
-      .input(z.object({ limit: z.number().default(50), offset: z.number().default(0) }))
-      .query(async ({ input }) => db.getAllQuotations(input.limit, input.offset)),
-
-    update: adminProcedure
-      .input(z.object({
-        quotationId: z.number(),
-        status: z.enum(['pending', 'quoted', 'accepted', 'rejected', 'expired']),
-        quotedPrice: z.number().optional(),
-        adminNotes: z.string().optional(),
-      }))
-      .mutation(async ({ input }) => db.updateQuotationStatus(input.quotationId, input.status, input.quotedPrice)),
-  }),
-
-  users: router({
-    profile: protectedProcedure.query(async ({ ctx }) => ctx.user),
-
-    updateProfile: protectedProcedure
-      .input(z.object({
-        name: z.string().optional(), businessName: z.string().optional(),
-        businessPhone: z.string().optional(), businessAddress: z.string().optional(),
-        gstNumber: z.string().optional(),
-      }))
-      .mutation(async ({ ctx, input }) => {
-        await db.updateUserProfile(ctx.user.id, input);
-        return { success: true };
-      }),
-
-    getAllDealers: adminProcedure
-      .input(z.object({ limit: z.number().default(50), offset: z.number().default(0) }))
-      .query(async ({ input }) => db.getAllUsers(input.limit, input.offset)),
-
-    updateCreditLimit: adminProcedure
-      .input(z.object({ userId: z.number(), creditLimit: z.number(), creditApproved: z.boolean() }))
-      .mutation(async ({ input }) => {
-        await db.updateUserCreditLimit(input.userId, input.creditLimit, input.creditApproved);
-        return { success: true };
-      }),
-  }),
-
-  adminDashboard: router({
-    stats: publicProcedure.query(async () => db.getDashboardStats()),
-
-    revenueChart: adminProcedure
-      .input(z.object({ days: z.number().default(30) }))
-      .query(async ({ input }) => db.getRevenueByDate(input.days)),
-
-    topProducts: adminProcedure
-      .input(z.object({ limit: z.number().default(10) }))
-      .query(async ({ input }) => db.getTopProducts(input.limit)),
-
-    profit: adminProcedure
-      .input(z.object({ days: z.number().int().min(1).max(3650).nullable().default(30) }))
-      .query(async ({ input }) => db.getProfitDashboard(input.days)),
-
-    orderStatusBreakdown: adminProcedure.query(async () => db.getOrderStatusBreakdown()),
-
-    paymentMethodBreakdown: adminProcedure.query(async () => db.getPaymentMethodBreakdown()),
-
-    lowStockProducts: adminProcedure
-      .input(z.object({ threshold: z.number().default(10) }))
-      .query(async ({ input }) => db.getLowStockProducts(input.threshold)),
-
-    customerMetrics: adminProcedure.query(async () => db.getCustomerMetrics()),
-
-    inventory: adminProcedure.query(async () => db.getAllInventoryWithStatus()),
-
-    inventoryMovementHistory: adminProcedure
-      .input(z.object({ productId: z.number().optional(), limit: z.number().default(100) }))
-      .query(async ({ input }) => db.getInventoryMovementHistory(input.productId, input.limit)),
-
-    lowStockSummary: adminProcedure.query(async () => db.getLowStockSummary()),
-
-    adjustInventory: adminProcedure
-      .input(z.object({
-        productId: z.number(),
-        quantityChange: z.number(),
-        movementType: z.enum(['purchase', 'sale', 'adjustment', 'return', 'damage']),
-        reason: z.string().optional(),
-        orderId: z.number().optional(),
-        notes: z.string().optional(),
-      }))
-      .mutation(async ({ input, ctx }) => {
-        const result = await db.adjustInventory(
-          input.productId,
-          input.quantityChange,
-          input.movementType,
-          input.reason,
-          ctx.user?.id,
-          input.orderId,
-          input.notes
-        );
-        return result || { success: false };
-      }),
-
-    updateReorderLevel: adminProcedure
-      .input(z.object({ productId: z.number(), reorderLevel: z.number() }))
-      .mutation(async ({ input }) => {
-        await db.updateReorderLevel(input.productId, input.reorderLevel);
-        return { success: true };
-      }),
-
-    updateInventory: adminProcedure
-      .input(z.object({ productId: z.number(), quantity: z.number(), moq: z.number().optional() }))
-      .mutation(async ({ input }) => {
-        await db.upsertInventory(input.productId, {
-          quantityInStock: input.quantity,
-          ...(input.moq ? { minimumOrderQuantity: input.moq } : {}),
-        });
-        return { success: true };
-      }),
-
-    // Shipping configuration
-    getShippingRates: adminProcedure.query(async () => db.getShippingRates()),
-
-    updateShippingRate: adminProcedure
-      .input(z.object({
-        id: z.number(),
-        minDistance: z.number().optional(),
-        maxDistance: z.number().optional(),
-        baseCost: z.number().optional(),
-        isActive: z.boolean().optional(),
-      }))
-      .mutation(async ({ input }) => {
-        const updated = await db.updateShippingRate(input.id, {
-          minDistance: input.minDistance,
-          maxDistance: input.maxDistance,
-          baseCost: input.baseCost,
-          isActive: input.isActive,
-        });
-        return updated || { success: false };
-      }),
-
-    calculateShipping: publicProcedure
-      .input(z.object({ distanceKm: z.number() }))
-      .query(async ({ input }) => {
-        const cost = await db.calculateShippingCost(input.distanceKm);
-        return { shippingCost: cost };
-      }),
-
-    calculateShippingByPincode: publicProcedure
-      .input(z.object({ pincode: z.string().regex(/^\d{6}$/), orderAmount: z.number().nonnegative() }))
-      .query(async ({ input }) => {
-        return db.getShippingQuoteByPincode(input.pincode, input.orderAmount);
-      }),
-
-    setManualShippingCharge: adminProcedure
-      .input(z.object({
-        orderId: z.number(),
-        shippingCharge: z.number().min(0),
-      }))
-      .mutation(async ({ input }) => {
-        const success = await db.setManualShippingCharge(input.orderId, input.shippingCharge);
-        return { success };
-      }),
-
-    getShippingConfig: adminProcedure.query(async () => db.getShippingConfig()),
-
-    listPinCodeZones: adminProcedure.query(async () => db.getPinCodeZones()),
-
-    savePinCodeZone: adminProcedure
-      .input(z.object({
-        pincode: z.string().regex(/^\d{6}$/, "Enter a valid 6-digit pincode"),
-        shippingCharge: z.number().min(0),
-        areaName: z.string().max(100).optional(),
-      }))
-      .mutation(async ({ input }) => {
-        const id = await db.savePinCodeZone(input.pincode, input.shippingCharge, input.areaName);
-        return { success: true, id };
-      }),
-
-    deletePinCodeZone: adminProcedure
-      .input(z.object({ id: z.number() }))
-      .mutation(async ({ input }) => ({ success: await db.deletePinCodeZone(input.id) })),
-
-  updateShippingConfig: adminProcedure
-  .input(z.object({
-    baseCost: z.number(),
-    costPerKm: z.number(),
-    freeShippingThreshold: z.number(),
-  }))
-.mutation(async ({ input }) => {
+export async function getCounterSalesSummaryByMonth(month: string) {
+  const db = await getDb();
+  if (!db) return { billCount: 0, totalSales: 0, totalReceived: 0, totalDue: 0, totalProfit: 0 };
+  const range = indiaMonthRange(month);
+  const rows = await db.select({
+    billCount: sql<number>`COUNT(*)`,
+    totalSales: sql<string>`COALESCE(SUM(${counterSales.totalAmount}), 0)`,
+    totalReceived: sql<string>`COALESCE(SUM(${counterSales.amountPaid}), 0)`,
+    totalDue: sql<string>`COALESCE(SUM(${counterSales.balanceDue}), 0)`,
+    totalProfit: sql<string>`COALESCE(SUM(${counterSales.grossProfit}), 0)`,
+  }).from(counterSales).where(and(
+    gte(counterSales.createdAt, range.start),
+    lt(counterSales.createdAt, range.end),
+  ));
+  const selectedMonth = rows[0];
+  return {
+    billCount: Number(selectedMonth?.billCount || 0),
+    totalSales: Number(selectedMonth?.totalSales || 0),
+    totalReceived: Number(selectedMonth?.totalReceived || 0),
+    totalDue: Number(selectedMonth?.totalDue || 0),
+    totalProfit: Number(selectedMonth?.totalProfit || 0),
+  };
+}
+
+/**
+ * Stores the customer bill and all private cost/profit values. The invoice UI
+ * only reads description, quantity and final selling rate; sourceType and
+ * purchaseCost are intentionally never needed by the customer.
+ */
+export async function createCounterSale(input: CounterBillDraft) {
+  const db = await getDb();
+  if (!db) throw new Error("Database is unavailable");
+
+  const items = input.items.map(item => {
+    const quantity = Math.max(1, Math.floor(Number(item.quantity)));
+    const listedRate = roundCounterMoney(Math.max(0, Number(item.listedRate)));
+    const unitPrice = roundCounterMoney(Math.max(0, Number(item.unitPrice)));
+    const purchaseCost = roundCounterMoney(Math.max(0, Number(item.purchaseCost)));
+    const totalPrice = roundCounterMoney(unitPrice * quantity);
+    const totalCost = roundCounterMoney(purchaseCost * quantity);
+    return { ...item, quantity, listedRate, unitPrice, purchaseCost, totalPrice, totalCost, profit: roundCounterMoney(totalPrice - totalCost) };
+  });
+
+  const listedAmount = roundCounterMoney(items.reduce((sum, item) => sum + item.listedRate * item.quantity, 0));
+  const totalAmount = roundCounterMoney(items.reduce((sum, item) => sum + item.totalPrice, 0));
+  const totalCost = roundCounterMoney(items.reduce((sum, item) => sum + item.totalCost, 0));
+  const grossProfit = roundCounterMoney(totalAmount - totalCost);
+  const amountPaid = roundCounterMoney(Math.min(Math.max(0, Number(input.amountPaid)), totalAmount));
+  const balanceDue = roundCounterMoney(totalAmount - amountPaid);
+  const paymentStatus = balanceDue <= 0 ? "paid" : amountPaid > 0 ? "partial" : "pending";
+
+  const result = await db.insert(counterSales).values({
+    billNumber: input.billNumber,
+    saleType: input.saleType,
+    customerName: input.customerName || null,
+    customerPhone: input.customerPhone || null,
+    customerAddress: input.customerAddress || null,
+    customerEmail: input.customerEmail || null,
+    workDescription: input.workDescription || null,
+    deliveryDate: input.deliveryDate || null,
+    quotationNumber: input.quotationNumber || null,
+    listedAmount: String(listedAmount),
+    discountAmount: String(roundCounterMoney(Math.max(0, listedAmount - totalAmount))),
+    totalAmount: String(totalAmount),
+    totalCost: String(totalCost),
+    grossProfit: String(grossProfit),
+    amountPaid: String(amountPaid),
+    balanceDue: String(balanceDue),
+    paymentMethod: input.paymentMethod,
+    paymentStatus,
+    showDiscount: input.showDiscount,
+    notes: input.notes || null,
+    createdByUserId: input.createdByUserId,
+  });
+  const counterSaleId = Number((result as any)[0]?.insertId || (result as any).insertId);
+  if (!counterSaleId) throw new Error("Counter bill could not be saved");
+
+  await db.insert(counterSaleItems).values(items.map(item => ({
+    counterSaleId,
+    productId: item.productId || null,
+    sourceType: item.sourceType,
+    description: item.description,
+    unit: item.unit || "piece",
+    quantity: item.quantity,
+    listedRate: String(item.listedRate),
+    unitPrice: String(item.unitPrice),
+    totalPrice: String(item.totalPrice),
+    purchaseCost: String(item.purchaseCost),
+    totalCost: String(item.totalCost),
+    profit: String(item.profit),
+  })));
+
+  // Only a product taken from the shop stock affects inventory. Outside
+  // material, labour and fitting are billing lines, not stock lines.
+  for (const item of items.filter(item => item.sourceType === "shop_stock" && item.productId)) {
+    const current = await db.select().from(inventory).where(eq(inventory.productId, item.productId!)).limit(1);
+    if (!current[0]) throw new Error(`${item.description} inventory was not found`);
+    if (current[0].quantityInStock < item.quantity) throw new Error(`${item.description} does not have enough stock`);
+    const newQuantity = current[0].quantityInStock - item.quantity;
+    await db.update(inventory).set({ quantityInStock: newQuantity, updatedAt: new Date() }).where(eq(inventory.id, current[0].id));
+    await db.insert(inventoryMovement).values({
+      productId: item.productId!,
+      quantityChanged: -item.quantity,
+      movementType: "sale",
+      reason: `Counter bill ${input.billNumber}`,
+      previousQuantity: current[0].quantityInStock,
+      newQuantity,
+      performedBy: input.createdByUserId,
+      notes: "Counter billing",
+    });
+  }
+
+  return getCounterSaleById(counterSaleId);
+}
+
+/**
+ * Updates a saved counter bill while keeping shop-stock quantities accurate.
+ * The earlier billed stock is returned first, then the edited lines are
+ * validated and deducted again. Outside material and labour never affect
+ * inventory.
+ */
+export async function updateCounterSale(counterSaleId: number, input: Omit<CounterBillDraft, "billNumber">) {
+  const db = await getDb();
+  if (!db) throw new Error("Database is unavailable");
+
+  const existing = await getCounterSaleById(counterSaleId);
+  if (!existing) throw new Error("Bill was not found");
+
+  const items = input.items.map(item => {
+    const quantity = Math.max(1, Math.floor(Number(item.quantity)));
+    const listedRate = roundCounterMoney(Math.max(0, Number(item.listedRate)));
+    const unitPrice = roundCounterMoney(Math.max(0, Number(item.unitPrice)));
+    const purchaseCost = roundCounterMoney(Math.max(0, Number(item.purchaseCost)));
+    const totalPrice = roundCounterMoney(unitPrice * quantity);
+    const totalCost = roundCounterMoney(purchaseCost * quantity);
+    return { ...item, quantity, listedRate, unitPrice, purchaseCost, totalPrice, totalCost, profit: roundCounterMoney(totalPrice - totalCost) };
+  });
+
+  const listedAmount = roundCounterMoney(items.reduce((sum, item) => sum + item.listedRate * item.quantity, 0));
+  const totalAmount = roundCounterMoney(items.reduce((sum, item) => sum + item.totalPrice, 0));
+  const totalCost = roundCounterMoney(items.reduce((sum, item) => sum + item.totalCost, 0));
+  const grossProfit = roundCounterMoney(totalAmount - totalCost);
+  const amountPaid = roundCounterMoney(Math.min(Math.max(0, Number(input.amountPaid)), totalAmount));
+  const balanceDue = roundCounterMoney(totalAmount - amountPaid);
+  const paymentStatus = balanceDue <= 0 ? "paid" : amountPaid > 0 ? "partial" : "pending";
+
+  const returnedQuantity = new Map<number, number>();
+  for (const item of existing.items.filter(item => item.sourceType === "shop_stock" && item.productId)) {
+    const productId = item.productId!;
+    returnedQuantity.set(productId, (returnedQuantity.get(productId) || 0) + Number(item.quantity));
+  }
+  const requestedQuantity = new Map<number, number>();
+  for (const item of items.filter(item => item.sourceType === "shop_stock" && item.productId)) {
+    const productId = item.productId!;
+    requestedQuantity.set(productId, (requestedQuantity.get(productId) || 0) + item.quantity);
+  }
+
+  // Check availability as if the original bill has first been put back.
+  for (const [productId, quantity] of requestedQuantity) {
+    const current = await db.select().from(inventory).where(eq(inventory.productId, productId)).limit(1);
+    if (!current[0] || current[0].quantityInStock + (returnedQuantity.get(productId) || 0) < quantity) {
+      throw new Error("One or more edited items do not have enough stock");
+    }
+  }
+
+  for (const item of existing.items.filter(item => item.sourceType === "shop_stock" && item.productId)) {
+    const current = await db.select().from(inventory).where(eq(inventory.productId, item.productId!)).limit(1);
+    if (!current[0]) throw new Error(`${item.description} inventory was not found`);
+    const newQuantity = current[0].quantityInStock + Number(item.quantity);
+    await db.update(inventory).set({ quantityInStock: newQuantity, updatedAt: new Date() }).where(eq(inventory.id, current[0].id));
+    await db.insert(inventoryMovement).values({
+      productId: item.productId!,
+      quantityChanged: Number(item.quantity),
+      movementType: "adjustment",
+      reason: `Counter bill ${existing.billNumber} edited`,
+      previousQuantity: current[0].quantityInStock,
+      newQuantity,
+      performedBy: input.createdByUserId,
+      notes: "Previous counter bill quantity restored for edit",
+    });
+  }
+
+  await db.delete(counterSaleItems).where(eq(counterSaleItems.counterSaleId, counterSaleId));
+  await db.update(counterSales).set({
+    saleType: input.saleType,
+    customerName: input.customerName || null,
+    customerPhone: input.customerPhone || null,
+    customerAddress: input.customerAddress || null,
+    customerEmail: input.customerEmail || null,
+    workDescription: input.workDescription || null,
+    deliveryDate: input.deliveryDate || null,
+    quotationNumber: input.quotationNumber || null,
+    listedAmount: String(listedAmount),
+    discountAmount: String(roundCounterMoney(Math.max(0, listedAmount - totalAmount))),
+    totalAmount: String(totalAmount),
+    totalCost: String(totalCost),
+    grossProfit: String(grossProfit),
+    amountPaid: String(amountPaid),
+    balanceDue: String(balanceDue),
+    paymentMethod: input.paymentMethod,
+    paymentStatus,
+    showDiscount: input.showDiscount,
+    notes: input.notes || null,
+    updatedAt: new Date(),
+  }).where(eq(counterSales.id, counterSaleId));
+  await db.insert(counterSaleItems).values(items.map(item => ({
+    counterSaleId,
+    productId: item.productId || null,
+    sourceType: item.sourceType,
+    description: item.description,
+    unit: item.unit || "piece",
+    quantity: item.quantity,
+    listedRate: String(item.listedRate),
+    unitPrice: String(item.unitPrice),
+    totalPrice: String(item.totalPrice),
+    purchaseCost: String(item.purchaseCost),
+    totalCost: String(item.totalCost),
+    profit: String(item.profit),
+  })));
+
+  for (const item of items.filter(item => item.sourceType === "shop_stock" && item.productId)) {
+    const current = await db.select().from(inventory).where(eq(inventory.productId, item.productId!)).limit(1);
+    if (!current[0]) throw new Error(`${item.description} inventory was not found`);
+    const newQuantity = current[0].quantityInStock - item.quantity;
+    await db.update(inventory).set({ quantityInStock: newQuantity, updatedAt: new Date() }).where(eq(inventory.id, current[0].id));
+    await db.insert(inventoryMovement).values({
+      productId: item.productId!,
+      quantityChanged: -item.quantity,
+      movementType: "sale",
+      reason: `Counter bill ${existing.billNumber} edited`,
+      previousQuantity: current[0].quantityInStock,
+      newQuantity,
+      performedBy: input.createdByUserId,
+      notes: "Updated counter billing",
+    });
+  }
+
+  return getCounterSaleById(counterSaleId);
+}
+
+/**
+ * Deletes one counter bill. Any items that came from shop stock are returned
+ * to inventory first; outside material, labour and fitting have no stock to
+ * restore.
+ */
+export async function deleteCounterSale(counterSaleId: number, performedBy: number) {
+  const db = await getDb();
+  if (!db) throw new Error("Database is unavailable");
+
+  const existing = await getCounterSaleById(counterSaleId);
+  if (!existing) throw new Error("Bill was not found");
+
+  for (const item of existing.items.filter(item => item.sourceType === "shop_stock" && item.productId)) {
+    const current = await db.select().from(inventory).where(eq(inventory.productId, item.productId!)).limit(1);
+    if (!current[0]) throw new Error(`${item.description} inventory was not found`);
+    const newQuantity = current[0].quantityInStock + Number(item.quantity);
+    await db.update(inventory).set({ quantityInStock: newQuantity, updatedAt: new Date() }).where(eq(inventory.id, current[0].id));
+    await db.insert(inventoryMovement).values({
+      productId: item.productId!,
+      quantityChanged: Number(item.quantity),
+      movementType: "adjustment",
+      reason: `Counter bill ${existing.billNumber} deleted`,
+      previousQuantity: current[0].quantityInStock,
+      newQuantity,
+      performedBy,
+      notes: "Stock restored after counter bill deletion",
+    });
+  }
+
+  await db.delete(counterSaleItems).where(eq(counterSaleItems.counterSaleId, counterSaleId));
+  await db.delete(counterSales).where(eq(counterSales.id, counterSaleId));
+  return { billNumber: existing.billNumber };
+}
+
+// ========================
+// SALESMAN SHOP BOOK
+// ========================
+
+export type SalesmanShopInput = {
+  id?: number;
+  shopName: string;
+  customerName: string;
+  customerPhone: string;
+  shippingAddress: string;
+  notes?: string;
+  salesmanId: number;
+};
+
+export async function getSalesmanShopById(shopId: number, salesmanId?: number) {
+  const db = await getDb();
+  if (!db) return undefined;
+  const accessCondition = salesmanId === undefined
+    ? eq(salesmanShops.id, shopId)
+    : and(eq(salesmanShops.id, shopId), eq(salesmanShops.createdBySalesRepId, salesmanId));
+  const rows = await db.select().from(salesmanShops).where(accessCondition).limit(1);
+  return rows[0];
+}
+
+export async function getSalesmanShops(salesmanId: number) {
+  const db = await getDb();
+  if (!db) return [];
+  return db.select().from(salesmanShops)
+    .where(eq(salesmanShops.createdBySalesRepId, salesmanId))
+    .orderBy(desc(salesmanShops.lastBookedAt), desc(salesmanShops.updatedAt))
+    .limit(500);
+}
+
+/**
+ * A phone number represents one shop contact. New orders automatically save
+ * a profile, while an existing profile is reused so the salesman need not
+ * enter the shop details again.
+ */
+export async function saveSalesmanShop(input: SalesmanShopInput) {
+  const db = await getDb();
+  if (!db) throw new Error("Database is unavailable");
+
+  const details = {
+    shopName: input.shopName,
+    customerName: input.customerName,
+    customerPhone: input.customerPhone,
+    shippingAddress: input.shippingAddress,
+    notes: input.notes || null,
+  };
+
+  if (input.id) {
+    const existing = await getSalesmanShopById(input.id, input.salesmanId);
+    if (!existing) throw new Error("Saved shop not found");
+    await db.update(salesmanShops).set({ ...details, updatedAt: new Date() }).where(and(
+      eq(salesmanShops.id, input.id),
+      eq(salesmanShops.createdBySalesRepId, input.salesmanId),
+    ));
+    return { ...existing, ...details, updatedAt: new Date() };
+  }
+
+  const existing = await db.select().from(salesmanShops)
+    .where(and(
+      eq(salesmanShops.customerPhone, input.customerPhone),
+      eq(salesmanShops.createdBySalesRepId, input.salesmanId),
+    ))
+    .limit(1);
+  if (existing[0]) {
+    await db.update(salesmanShops).set({ ...details, updatedAt: new Date() }).where(and(
+      eq(salesmanShops.id, existing[0].id),
+      eq(salesmanShops.createdBySalesRepId, input.salesmanId),
+    ));
+    return { ...existing[0], ...details, updatedAt: new Date() };
+  }
+
+  const result = await db.insert(salesmanShops).values({
+    ...details,
+    createdBySalesRepId: input.salesmanId,
+  });
+  const shopId = Number((result as any)[0]?.insertId || (result as any).insertId);
+  const savedShop = await getSalesmanShopById(shopId, input.salesmanId);
+  if (!savedShop) throw new Error("Saved shop could not be created");
+  return savedShop;
+}
+
+export async function markSalesmanShopBooked(shopId: number, salesmanId: number) {
+  const db = await getDb();
+  if (!db) return;
+  const now = new Date();
+  await db.update(salesmanShops).set({
+    lastBookedBySalesRepId: salesmanId,
+    lastBookedAt: now,
+    updatedAt: now,
+  }).where(and(
+    eq(salesmanShops.id, shopId),
+    eq(salesmanShops.createdBySalesRepId, salesmanId),
+  ));
+}
+
+export async function getSalesmanShopOrderHistory(shopId: number, salesmanId: number) {
+  const db = await getDb();
+  if (!db) return [];
+  const shop = await getSalesmanShopById(shopId, salesmanId);
+  if (!shop) throw new Error("Saved shop not found");
+
+  // The phone fallback includes salesman orders created before the Shop Book
+  // feature was added. New orders are also linked through salesmanShopId.
+  const shopOrders = await db.select().from(orders)
+    .where(and(
+      eq(orders.createdBySalesRepId, salesmanId),
+      or(eq(orders.salesmanShopId, shopId), eq(orders.customerPhone, shop.customerPhone)),
+    ))
+    .orderBy(desc(orders.createdAt))
+    .limit(50);
+
+  return Promise.all(shopOrders.map(async (order) => {
+    const items = await db.select({
+      productId: orderItems.productId,
+      quantity: orderItems.quantity,
+      unitPrice: orderItems.unitPrice,
+      productName: products.name,
+      partNumber: products.partNumber,
+    }).from(orderItems)
+      .leftJoin(products, eq(orderItems.productId, products.id))
+      .where(eq(orderItems.orderId, order.id));
+    return { ...order, items };
+  }));
+}
+
+export async function setRazorpayOrderId(orderId: number, razorpayOrderId: string) {
+  const database = await getDb();
+  if (!database) throw new Error("Database is unavailable");
+  await database
+    .update(orders)
+    .set({ razorpayOrderId, updatedAt: new Date() })
+    .where(eq(orders.id, orderId));
+}
+
+export async function getOrderByRazorpayPaymentId(razorpayPaymentId: string) {
+  const database = await getDb();
+  if (!database) return undefined;
+  const result = await database
+    .select()
+    .from(orders)
+    .where(eq(orders.razorpayPaymentId, razorpayPaymentId))
+    .limit(1);
+  return result[0];
+}
+
+// ========================
+// RETURN REQUEST FUNCTIONS
+// ========================
+
+export async function createReturnRequest(input: { orderId: number; userId: number; reason: string }) {
+  const database = await getDb();
+  if (!database) throw new Error("Database is unavailable");
+  const result = await database.insert(returnRequests).values(input);
+  return Number((result as any)[0]?.insertId || (result as any).insertId);
+}
+
+export async function getReturnRequestsByOrderId(orderId: number) {
+  const database = await getDb();
+  if (!database) return [];
+  return database.select().from(returnRequests).where(eq(returnRequests.orderId, orderId)).orderBy(desc(returnRequests.createdAt));
+}
+
+export async function getAllReturnRequests() {
+  const database = await getDb();
+  if (!database) return [];
+  return database.select().from(returnRequests).orderBy(desc(returnRequests.createdAt));
+}
+
+export async function updateReturnRequest(input: { id: number; status: "requested" | "approved" | "rejected" | "completed"; adminNote?: string }) {
+  const database = await getDb();
+  if (!database) throw new Error("Database is unavailable");
+  await database.update(returnRequests).set({ status: input.status, adminNote: input.adminNote, updatedAt: new Date() }).where(eq(returnRequests.id, input.id));
+}
+
+export async function completeRazorpayPayment(input: {
+  orderId: number;
+  razorpayPaymentId: string;
+}) {
+  const database = await getDb();
+  if (!database) throw new Error("Database is unavailable");
+  await database
+    .update(orders)
+    .set({
+      razorpayPaymentId: input.razorpayPaymentId,
+      paymentStatus: "completed",
+      updatedAt: new Date(),
+    })
+    .where(eq(orders.id, input.orderId));
+}
+
+export async function getOrdersByUserId(userId: number) {
+  const db = await getDb();
+  if (!db) return [];
+  return db.select().from(orders).where(eq(orders.userId, userId)).orderBy(desc(orders.createdAt));
+}
+
+export async function getAllOrders(limit = 50, offset = 0) {
+  const db = await getDb();
+  if (!db) return [];
+  const orderList = await db.select().from(orders).orderBy(desc(orders.createdAt)).limit(limit).offset(offset);
+  
+  // Fetch items for each order with product names and images
+  const ordersWithItems = await Promise.all(orderList.map(async (order) => {
+    const items = await db.select({
+      id: orderItems.id,
+      quantity: orderItems.quantity,
+      unitPrice: orderItems.unitPrice,
+      totalPrice: orderItems.totalPrice,
+      productName: products.name,
+      partNumber: products.partNumber,
+      basePrice: products.basePrice,
+      price: orderItems.unitPrice,
+      productImage: products.imageUrl,
+      selectedColor: orderItems.selectedColor,
+      selectedSize: orderItems.selectedSize,
+    }).from(orderItems)
+      .leftJoin(products, eq(orderItems.productId, products.id))
+      .where(eq(orderItems.orderId, order.id));
+    return { ...order, items };
+  }));
+  
+  return ordersWithItems;
+}
+
+export async function updateOrderStatus(orderId: number, status: string, trackingNumber?: string) {
+  const db = await getDb();
+  if (!db) return false;
+  const updateData: any = { orderStatus: status as any, updatedAt: new Date() };
+  if (trackingNumber) updateData.trackingNumber = trackingNumber;
+  
+  // Record timestamp for each status change
+  const now = new Date();
+  if (status === 'confirmed') updateData.confirmedAt = now;
+  else if (status === 'processing') updateData.processingAt = now;
+  else if (status === 'shipped') updateData.shippedAt = now;
+  else if (status === 'delivered') {
+    updateData.deliveredAt = now;
+    updateData.paymentStatus = 'completed';
+  }
+  
+  await db.update(orders).set(updateData).where(eq(orders.id, orderId));
+  return true;
+}
+
+export async function addOrderItems(orderId: number, items: any[]) {
+  const db = await getDb();
+  if (!db) return false;
+  for (const item of items) {
+    await db.insert(orderItems).values({ orderId, ...item });
+  }
+  return true;
+}
+
+export async function getOrderItems(orderId: number) {
+  const db = await getDb();
+  if (!db) return [];
+  return await db.select().from(orderItems).where(eq(orderItems.orderId, orderId));
+}
+
+export async function setManualShippingCharge(orderId: number, shippingCharge: number) {
+  const database = await getDb();
+  if (!database) return false;
+  await database.update(orders).set({ manualShippingCharge: shippingCharge as any, updatedAt: new Date() }).where(eq(orders.id, orderId));
+  return true;
+}
+
+// ========================
+// DELIVERY STAFF & OTP CONFIRMATION
+// ========================
+
+// Keeping the assignment in the existing order_tracking table means this
+// feature works without creating a new database table. The marker is never
+// shown to delivery staff; it is only read by the secure server routes below.
+const DELIVERY_ASSIGNMENT_PREFIX = "DELIVERY_ASSIGNMENT:";
+
+function makeDeliveryAssignmentNote(deliveryStaffId: number, otp: string) {
+  return `${DELIVERY_ASSIGNMENT_PREFIX}${JSON.stringify({ deliveryStaffId, otp })}`;
+}
+
+function readDeliveryAssignment(note: string | null) {
+  if (!note?.startsWith(DELIVERY_ASSIGNMENT_PREFIX)) return null;
   try {
+    const value = JSON.parse(note.slice(DELIVERY_ASSIGNMENT_PREFIX.length));
+    if (typeof value.deliveryStaffId !== "number" || !/^\d{6}$/.test(value.otp)) return null;
+    return value as { deliveryStaffId: number; otp: string };
+  } catch {
+    return null;
+  }
+}
 
-    const success = await db.updateShippingConfig(
-      input.baseCost,
-      input.costPerKm,
-      input.freeShippingThreshold
+export async function createDeliveryStaff(input: {
+  name: string;
+  email: string;
+  phone?: string;
+  password: string;
+}) {
+  const database = await getDb();
+  if (!database) throw new Error("Database not available");
+
+  const existing = await getUserByEmail(input.email);
+  if (existing) throw new Error("This email is already in use");
+
+  const bcrypt = await import("bcryptjs").then((module) => module.default || module);
+  const passwordHash = await bcrypt.hash(input.password, 10);
+  const result = await database.insert(users).values({
+    openId: `delivery_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`,
+    name: input.name,
+    email: input.email,
+    businessPhone: input.phone || null,
+    passwordHash,
+    loginMethod: "delivery_portal",
+    // sales_rep is an existing restricted role. It has no admin permissions.
+    role: "sales_rep",
+    isVerified: true,
+    lastSignedIn: new Date(),
+  } as any);
+
+  return { id: Number((result as any)[0]?.insertId || (result as any).insertId) };
+}
+
+export async function createSalesman(input: { name: string; email: string; phone?: string; password: string; commissionRate?: number }) {
+  const database = await getDb();
+  if (!database) throw new Error("Database not available");
+  if (await getUserByEmail(input.email)) throw new Error("This email is already in use");
+  const bcrypt = await import("bcryptjs").then((module) => module.default || module);
+  const passwordHash = await bcrypt.hash(input.password, 10);
+  const result = await database.insert(users).values({
+    openId: `salesman_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`,
+    name: input.name, email: input.email, businessPhone: input.phone || null, passwordHash,
+    loginMethod: "salesman_portal", role: "sales_rep", isVerified: true, lastSignedIn: new Date(),
+    commissionRate: String(input.commissionRate || 0),
+  } as any);
+  return { id: Number((result as any)[0]?.insertId || (result as any).insertId) };
+}
+
+export async function getSalesmen() {
+  const database = await getDb();
+  if (!database) return [];
+  return database.select({ id: users.id, name: users.name, email: users.email, phone: users.businessPhone, isActive: users.isVerified, commissionRate: users.commissionRate })
+    .from(users).where(eq(users.loginMethod, "salesman_portal")).orderBy(asc(users.name));
+}
+
+export async function updateSalesmanCommissionRate(salesmanId: number, commissionRate: number) {
+  const database = await getDb();
+  if (!database) throw new Error("Database not available");
+  await database.update(users)
+    .set({ commissionRate: String(commissionRate), updatedAt: new Date() } as any)
+    .where(and(eq(users.id, salesmanId), eq(users.loginMethod, "salesman_portal")));
+  return true;
+}
+
+export async function authenticateSalesman(email: string, password: string) {
+  const staff = await getUserByEmail(email);
+  if (!staff || staff.role !== "sales_rep" || staff.loginMethod !== "salesman_portal" || !staff.passwordHash) return null;
+  const bcrypt = await import("bcryptjs").then((module) => module.default || module);
+  return (await bcrypt.compare(password, staff.passwordHash)) ? staff : null;
+}
+
+export async function getDeliveryStaff() {
+  const database = await getDb();
+  if (!database) return [];
+  return database
+    .select({
+      id: users.id,
+      name: users.name,
+      email: users.email,
+      phone: users.businessPhone,
+      isActive: users.isVerified,
+    })
+    .from(users)
+    .where(eq(users.loginMethod, "delivery_portal"))
+    .orderBy(asc(users.name));
+}
+
+export async function authenticateDeliveryStaff(email: string, password: string) {
+  const staff = await getUserByEmail(email);
+  if (!staff || staff.role !== "sales_rep" || !staff.passwordHash) return null;
+
+  const bcrypt = await import("bcryptjs").then((module) => module.default || module);
+  const passwordMatches = await bcrypt.compare(password, staff.passwordHash);
+  if (!passwordMatches) return null;
+  return staff;
+}
+
+export async function assignOrderToDeliveryStaff(orderId: number, deliveryStaffId: number) {
+  const database = await getDb();
+  if (!database) throw new Error("Database not available");
+
+  const order = await getOrderById(orderId);
+  if (!order || order.orderStatus !== "shipped") {
+    throw new Error("Only shipped orders can be assigned for delivery");
+  }
+
+  const staff = await getUserById(deliveryStaffId);
+  if (!staff || staff.role !== "sales_rep") throw new Error("Delivery staff member not found");
+
+  const otp = String(Math.floor(100000 + Math.random() * 900000));
+  const note = makeDeliveryAssignmentNote(deliveryStaffId, otp);
+  const existing = await database
+    .select()
+    .from(orderTracking)
+    .where(and(eq(orderTracking.orderId, orderId), like(orderTracking.notes, `${DELIVERY_ASSIGNMENT_PREFIX}%`)))
+    .orderBy(desc(orderTracking.createdAt))
+    .limit(1);
+
+  if (existing[0]) {
+    await database
+      .update(orderTracking)
+      .set({ status: "shipped", statusChangedBy: deliveryStaffId, notes: note })
+      .where(eq(orderTracking.id, existing[0].id));
+  } else {
+    await createOrderTracking({
+      orderId,
+      status: "shipped",
+      statusChangedBy: deliveryStaffId,
+      notes: note,
+    });
+  }
+
+  return { otp };
+}
+
+export async function getDeliveryOrdersForStaff(deliveryStaffId: number) {
+  const database = await getDb();
+  if (!database) return [];
+
+  const rows = await database
+    .select({
+      order: getTableColumns(orders),
+      assignmentNote: orderTracking.notes,
+      customerName: users.name,
+      customerPhone: users.businessPhone,
+    })
+    .from(orderTracking)
+    .innerJoin(orders, eq(orderTracking.orderId, orders.id))
+    .leftJoin(users, eq(orders.userId, users.id))
+    .where(
+      and(
+        eq(orderTracking.statusChangedBy, deliveryStaffId),
+        eq(orderTracking.status, "shipped"),
+        eq(orders.orderStatus, "shipped"),
+        like(orderTracking.notes, `${DELIVERY_ASSIGNMENT_PREFIX}%`),
+      ),
+    )
+    .orderBy(desc(orders.createdAt));
+
+  return rows.map(({ assignmentNote: _assignmentNote, ...row }) => row);
+}
+
+export async function getDeliveryOtpForCustomer(orderId: number) {
+  const database = await getDb();
+  if (!database) return null;
+
+  const assignments = await database
+    .select({ notes: orderTracking.notes })
+    .from(orderTracking)
+    .where(and(eq(orderTracking.orderId, orderId), like(orderTracking.notes, `${DELIVERY_ASSIGNMENT_PREFIX}%`)))
+    .orderBy(desc(orderTracking.createdAt))
+    .limit(1);
+
+  const assignment = readDeliveryAssignment(assignments[0]?.notes ?? null);
+  return assignment?.otp ?? null;
+}
+
+export async function confirmDeliveryWithOtp(orderId: number, deliveryStaffId: number, otp: string) {
+  const database = await getDb();
+  if (!database) return { success: false, message: "Database not available" };
+
+  const order = await getOrderById(orderId);
+  if (!order || order.orderStatus !== "shipped") {
+    return { success: false, message: "This order is not ready for delivery confirmation" };
+  }
+
+  const assignments = await database
+    .select({ notes: orderTracking.notes })
+    .from(orderTracking)
+    .where(and(eq(orderTracking.orderId, orderId), eq(orderTracking.statusChangedBy, deliveryStaffId), like(orderTracking.notes, `${DELIVERY_ASSIGNMENT_PREFIX}%`)))
+    .orderBy(desc(orderTracking.createdAt))
+    .limit(1);
+
+  const assignment = readDeliveryAssignment(assignments[0]?.notes ?? null);
+  if (!assignment || assignment.deliveryStaffId !== deliveryStaffId || assignment.otp !== otp) {
+    return { success: false, message: "Incorrect delivery OTP" };
+  }
+
+  await updateOrderStatus(orderId, "delivered");
+  await createOrderTracking({
+    orderId,
+    status: "delivered",
+    statusChangedBy: deliveryStaffId,
+    notes: "Delivery OTP verified by delivery staff",
+  });
+  return { success: true, message: "Delivery confirmed" };
+}
+
+// ========================
+// QUOTATION FUNCTIONS
+// ========================
+
+export async function createQuotation(quotationData: any) {
+  const db = await getDb();
+  if (!db) return undefined;
+  return await db.insert(quotations).values(quotationData);
+}
+
+export async function getQuotationById(id: number) {
+  const db = await getDb();
+  if (!db) return undefined;
+  const result = await db.select().from(quotations).where(eq(quotations.id, id)).limit(1);
+  return result.length > 0 ? result[0] : undefined;
+}
+
+export async function getQuotationsByUserId(userId: number) {
+  const db = await getDb();
+  if (!db) return [];
+  return await db.select().from(quotations).where(eq(quotations.userId, userId)).orderBy(desc(quotations.createdAt));
+}
+
+export async function getAllQuotations(limit = 50, offset = 0) {
+  const db = await getDb();
+  if (!db) return [];
+  return await db.select().from(quotations).orderBy(desc(quotations.createdAt)).limit(limit).offset(offset);
+}
+
+export async function updateQuotationStatus(quotationId: number, status: string, quotedPrice?: number) {
+  const db = await getDb();
+  if (!db) return false;
+  const updateData: any = { status: status as any, updatedAt: new Date() };
+  if (quotedPrice) updateData.quotedPrice = quotedPrice;
+  await db.update(quotations).set(updateData).where(eq(quotations.id, quotationId));
+  return true;
+}
+
+// ========================
+// TIERED PRICING
+// ========================
+
+
+
+// ========================
+// GST CONFIGURATION
+// ========================
+
+export async function getGstConfiguration() {
+  const db = await getDb();
+  if (!db) return undefined;
+  const result = await db.select().from(gstConfiguration).limit(1);
+  return result.length > 0 ? result[0] : undefined;
+}
+
+export async function updateGstConfiguration(data: any) {
+  const db = await getDb();
+  if (!db) return false;
+  const existing = await getGstConfiguration();
+  if (existing) {
+    await db.update(gstConfiguration).set({ ...data, updatedAt: new Date() }).where(eq(gstConfiguration.id, existing.id));
+  } else {
+    await db.insert(gstConfiguration).values({ ...data, createdAt: new Date(), updatedAt: new Date() });
+  }
+  return true;
+}
+
+// ========================
+// ADMIN DASHBOARD STATS
+// ========================
+
+export async function getDashboardStats() {
+  const db = await getDb();
+  if (!db) return { totalProducts: 0, totalOrders: 0, totalRevenue: 0, totalUsers: 0, pendingOrders: 0, pendingQuotations: 0 };
+
+  const [productCount] = await db.select({ count: sql<number>`count(*)` }).from(products).where(eq(products.isActive, true));
+const [orderCount] = await db
+  .select({ count: sql<number>`count(*)` })
+  .from(orders)
+  .where(eq(orders.orderStatus, "delivered"));  
+  const [revenueResult] = await db.select({ total: sql<string>`COALESCE(SUM(totalAmount), 0)` }).from(orders).where(eq(orders.paymentStatus, 'completed'));
+  const [userCount] = await db.select({ count: sql<number>`count(*)` }).from(users);
+  const [pendingOrderCount] = await db.select({ count: sql<number>`count(*)` }).from(orders).where(eq(orders.orderStatus, 'pending'));
+
+  // quotations table may not exist in all deployments - handle gracefully
+  let pendingQuotations = 0;
+  try {
+    const [pendingQuoteCount] = await db.select({ count: sql<number>`count(*)` }).from(quotations).where(eq(quotations.status, 'pending'));
+    pendingQuotations = pendingQuoteCount?.count || 0;
+  } catch (err) {
+    // Table doesn't exist yet, return 0
+    pendingQuotations = 0;
+  }
+
+  return {
+    totalProducts: productCount?.count || 0,
+    totalOrders: orderCount?.count || 0,
+    totalRevenue: Number(revenueResult?.total || 0),
+    totalUsers: userCount?.count || 0,
+    pendingOrders: pendingOrderCount?.count || 0,
+    pendingQuotations,
+  };
+}
+
+
+// ========================
+// ADDITIONAL HELPER FUNCTIONS
+// ========================
+
+export async function findOrCreateCategory(name: string): Promise<number> {
+  const db = await getDb();
+  if (!db) return 1;
+  const existing = await db.select().from(categories).where(eq(categories.name, name)).limit(1);
+  if (existing.length > 0) return existing[0].id;
+  const result = await db.insert(categories).values({ name, createdAt: new Date(), updatedAt: new Date() });
+  // Get the newly created category
+  const newCat = await db.select().from(categories).where(eq(categories.name, name)).limit(1);
+  return newCat.length > 0 ? newCat[0].id : 1;
+}
+
+export async function getCategoryById(id: number | null) {
+  if (!id) return undefined;
+  const db = await getDb();
+  if (!db) return undefined;
+  const result = await db.select().from(categories).where(eq(categories.id, id)).limit(1);
+  return result.length > 0 ? result[0] : undefined;
+}
+
+export async function getShippingRates() {
+  const db = await getDb();
+  if (!db) return [];
+  return await db.select().from(shippingRates);
+}
+
+export async function updateShippingRate(id: number, data: { minDistance?: number, maxDistance?: number, baseCost?: number, isActive?: boolean }) {
+  const database = await getDb();
+  if (!database) return null;
+  const updateData: any = { updatedAt: new Date() };
+  if (data.minDistance !== undefined) updateData.minDistance = data.minDistance;
+  if (data.maxDistance !== undefined) updateData.maxDistance = data.maxDistance;
+  if (data.baseCost !== undefined) updateData.baseCost = data.baseCost;
+  if (data.isActive !== undefined) updateData.isActive = data.isActive;
+  
+  await database.update(shippingRates).set(updateData).where(eq(shippingRates.id, id));
+  return await database.select().from(shippingRates).where(eq(shippingRates.id, id)).then(rows => rows[0]);
+}
+
+export async function calculateShippingCost(distanceKm: number) {
+  const db = await getDb();
+  if (!db) return 0;
+  
+  const rates = await db.select().from(shippingRates).where(eq(shippingRates.isActive, true));
+  if (rates.length === 0) return 0;
+  
+  const rate = rates[0];
+  const baseCost = Number(rate.baseCost) || 0;
+  const costPerKm = Number(rate.costPerKm) || 0;
+  
+  return baseCost + (distanceKm * costPerKm);
+}
+
+
+export async function updateCartItemQuantity(cartItemId: number, quantity: number) {
+  const db = await getDb();
+  if (!db) return false;
+  await db.update(cartItems).set({ quantity, updatedAt: new Date() }).where(eq(cartItems.id, cartItemId));
+  return true;
+}
+
+
+// Distance-based shipping calculation using Google Maps
+// Calculates distance from warehouse to customer address and applies per-km charge
+export async function calculateShippingByDistance(customerAddress: string) {
+  const { makeRequest } = await import('./_core/map');
+  const WAREHOUSE_LOCATION = "Udhana, Surat - 394210, India";
+
+  try {
+    // Use Distance Matrix API to get distance
+    const result = await makeRequest<any>(
+      "/maps/api/distancematrix/json",
+      {
+        origins: WAREHOUSE_LOCATION,
+        destinations: customerAddress,
+        mode: "driving",
+        units: "metric"
+      }
     );
 
+    if (result.status !== "OK" || !result.rows || result.rows.length === 0) {
+      console.error("Distance Matrix API error:", result);
+      throw new Error("Unable to calculate delivery distance");
+    }
 
-    return { success };
-  } catch (err) {
-    console.error("Shipping Error:", err);
-    throw err;
+    const element = result.rows[0]?.elements?.[0];
+    if (!element || element.status !== "OK") {
+      console.error("Distance calculation failed:", element);
+      throw new Error("Unable to calculate delivery distance");
+    }
+
+    // Distance in meters, convert to km
+    const distanceKm = Math.round(element.distance.value / 1000);
+
+    // Get per-km shipping configuration
+    const db = await getDb();
+    if (!db) throw new Error("Shipping configuration is unavailable");
+    
+    const config = await db.select().from(shippingRates).limit(1);
+    if (config.length === 0) {
+      console.error(`No shipping configuration found`);
+      throw new Error("Shipping configuration is unavailable");
+    }
+
+    const baseCost = Number(config[0].baseCost) || 0;
+    const costPerKm = Number(config[0].costPerKm) || 0;
+    
+    // Calculate: Base Cost + (Distance × Cost Per Km)
+    const shippingCost = baseCost + (distanceKm * costPerKm);
+    return shippingCost;
+  } catch (error) {
+    console.error("Error calculating shipping distance:", error);
+    throw new Error("Unable to calculate delivery charge for this address");
   }
-}),  
+}
 
-    customers: adminProcedure
-      .input(z.object({
-        search: z.string().optional(),
-        segment: z.string().optional(),
-        limit: z.number().default(50),
-        offset: z.number().default(0),
-      }))
-      .query(async ({ input }) => db.getAllCustomers(input)),
+// Per-kilometer shipping configuration
+export async function getShippingConfig() {
+  const db = await getDb();
+  if (!db) return { baseCost: 0, costPerKm: 0 };
+  
+  const config = await db.select().from(shippingRates).limit(1);
+  if (config.length === 0) {
+    return { baseCost: 0, costPerKm: 0, freeShippingThreshold: 1000 };
+  }
+  
+  return {
+    baseCost: Number(config[0].baseCost) || 0,
+    costPerKm: Number(config[0].costPerKm) || 0,
+    freeShippingThreshold: Number(config[0].minDistance) || 1000,
+  };
+}
 
-    customerDetail: adminProcedure
-      .input(z.number())
-      .query(async ({ input }) => db.getCustomerDetail(input)),
+// PIN-code delivery charges. Each PIN code is stored as a one-code zone so an
+// admin can set a different charge for every Surat area without a Maps API.
+export async function getPinCodeZones() {
+  const db = await getDb();
+  if (!db) return [];
+  return db.select().from(pinCodeZones).orderBy(asc(pinCodeZones.pinCodeStart));
+}
 
-    customerAnalytics: adminProcedure
-      .input(z.number())
-      .query(async ({ input }) => db.getCustomerAnalytics(input)),
+export async function savePinCodeZone(pincode: string, shippingCharge: number, areaName?: string) {
+  const db = await getDb();
+  if (!db) throw new Error("Database is unavailable");
 
-    addCustomerNote: adminProcedure
-      .input(z.object({
-        customerId: z.number(),
-        noteType: z.enum(['call', 'email', 'meeting', 'follow_up', 'issue', 'feedback', 'other']),
-        subject: z.string().optional(),
-        content: z.string(),
-        isInternal: z.boolean().default(true),
-      }))
-      .mutation(async ({ input, ctx }) => {
-        if (!ctx.user?.id) throw new TRPCError({ code: 'UNAUTHORIZED' });
-        await db.addCustomerNote(input.customerId, ctx.user.id, {
-          noteType: input.noteType,
-          subject: input.subject,
-          content: input.content,
-          isInternal: input.isInternal,
-        });
-        return { success: true };
-      }),
+  const existing = await db
+    .select()
+    .from(pinCodeZones)
+    .where(and(eq(pinCodeZones.pinCodeStart, pincode), eq(pinCodeZones.pinCodeEnd, pincode)))
+    .limit(1);
 
-    updateCustomerSegment: adminProcedure
-      .input(z.object({
-        customerId: z.number(),
-        segment: z.enum(['vip', 'regular', 'inactive', 'new', 'at_risk', 'high_value']),
-        reason: z.string().optional(),
-      }))
-      .mutation(async ({ input }) => {
-        await db.updateCustomerSegment(input.customerId, input.segment, input.reason);
-        return { success: true };
-      }),
+  if (existing.length > 0) {
+    await db
+      .update(pinCodeZones)
+      .set({
+        areaName: areaName?.trim() || "Surat",
+        shippingCost: String(shippingCharge),
+        isActive: true,
+        updatedAt: new Date(),
+      })
+      .where(eq(pinCodeZones.id, existing[0].id));
+    return existing[0].id;
+  }
 
-    customersBySegment: adminProcedure
-      .input(z.enum(['vip', 'regular', 'inactive', 'new', 'at_risk', 'high_value']))
-      .query(async ({ input }) => db.getCustomersBySegment(input)),
+  const result = await db.insert(pinCodeZones).values({
+    pinCodeStart: pincode,
+    pinCodeEnd: pincode,
+    zone: "Surat",
+    areaName: areaName?.trim() || "Surat",
+    shippingCost: String(shippingCharge),
+    isActive: true,
+  });
+  return Number((result as any)[0]?.insertId);
+}
 
-    customerNotes: adminProcedure
-      .input(z.object({
-        customerId: z.number(),
-        limit: z.number().default(50),
-      }))
-      .query(async ({ input }) => db.getCustomerNotes(input.customerId, input.limit)),
+export async function deletePinCodeZone(id: number) {
+  const db = await getDb();
+  if (!db) throw new Error("Database is unavailable");
+  await db.delete(pinCodeZones).where(eq(pinCodeZones.id, id));
+  return true;
+}
 
-    getAllCategories: adminProcedure
-      .query(async () => db.getAllCategories()),
+export async function getShippingQuoteByPincode(pincode: string, orderAmount: number) {
+  const db = await getDb();
+  if (!db) throw new Error("Shipping service is unavailable");
 
-    createCategory: adminProcedure
-      .input(z.object({
-        name: z.string().min(1),
-        description: z.string().optional(),
-      }))
-      .mutation(async ({ input }) => {
-        await db.createCategory({
-          name: input.name,
-          description: input.description || null,
-          createdAt: new Date(),
-        });
-        return { success: true };
-      }),
+  const zones = await db
+    .select()
+    .from(pinCodeZones)
+    .where(eq(pinCodeZones.isActive, true));
+  const zone = zones.find(item => pincode >= item.pinCodeStart && pincode <= item.pinCodeEnd);
 
-    updateCategory: adminProcedure
-      .input(z.object({
-        id: z.number(),
-        name: z.string().min(1),
-        description: z.string().optional(),
-      }))
-      .mutation(async ({ input }) => {
-        const success = await db.updateCategory(input.id, input.name, input.description);
+  if (!zone) {
+    return { available: false, shippingCost: 0, isFreeShipping: false, areaName: "" };
+  }
+
+  const config = await getShippingConfig();
+  const freeShippingThreshold = Number(config.freeShippingThreshold) || 0;
+  if (freeShippingThreshold > 0 && orderAmount >= freeShippingThreshold) {
+    return { available: true, shippingCost: 0, isFreeShipping: true, areaName: zone.areaName };
+  }
+
+  return {
+    available: true,
+    shippingCost: Number(zone.shippingCost),
+    isFreeShipping: false,
+    areaName: zone.areaName,
+  };
+}
+
+export async function updateShippingConfig(baseCost: number, costPerKm: number, freeShippingThreshold: number) {
+  const db = await getDb();
+  if (!db) return false;
+  
+  // Update first record with new config
+  const existing = await db.select().from(shippingRates).limit(1);
+  
+  if (existing.length > 0) {
+    await db.update(shippingRates)
+      .set({ baseCost: String(baseCost), costPerKm: String(costPerKm), minDistance: freeShippingThreshold, updatedAt: new Date() })
+      .where(eq(shippingRates.id, existing[0].id));
+  } else {
+    // Create first config if doesn't exist
+    await db.insert(shippingRates).values({
+      minDistance: freeShippingThreshold,
+      maxDistance: 1000,
+      baseCost: String(baseCost),
+      costPerKm: String(costPerKm),
+      isActive: true,
+    });
+  }
+  
+  return true;
+}
+
+
+// ========================
+// INVENTORY DEDUCTION
+// ========================
+
+export async function deductInventoryForOrder(orderId: number): Promise<boolean> {
+  const db = await getDb();
+  if (!db) { console.warn("[Database] Cannot deduct inventory: database not available"); return false; }
+
+  try {
+    const order = await db.select({ inventoryDeducted: orders.inventoryDeducted })
+      .from(orders)
+      .where(eq(orders.id, orderId))
+      .limit(1);
+    if (!order[0]) return false;
+    if (order[0].inventoryDeducted) return true;
+
+    // Get order items
+    const items = await db.select().from(orderItems).where(eq(orderItems.orderId, orderId));
+    
+    if (items.length === 0) {
+      console.warn("[Inventory] No items found for order", orderId);
+      return false;
+    }
+
+    // Deduct inventory for each item
+    for (const item of items) {
+      const currentInventory = await db.select().from(inventory).where(eq(inventory.productId, item.productId));
+      
+      if (currentInventory.length > 0) {
+        const inv = currentInventory[0];
+        const newQuantity = Math.max(0, inv.quantityInStock - item.quantity);
         
- 
-        return { success };
-      }),
-
-     deleteCategory: adminProcedure   
-      .input(z.number())
-      .mutation(async ({ input }) => {
-        
-        const success = await db.deleteCategory(input);
-
-        
-        return { success };
-      }),
-
-    getLowStockAlerts: adminProcedure.query(async () => {
-      const { getLowStockAlerts } = await import("./_core/inventorySync");
-      return getLowStockAlerts();
-    }),
-
-    getInventorySyncStatus: adminProcedure.query(async () => {
-      const { getInventorySyncStatus } = await import("./_core/inventorySync");
-      return getInventorySyncStatus();
-    }),
-
-    bulkUpdateInventory: adminProcedure
-      .input(z.array(z.object({
-        productId: z.number(),
-        quantityInStock: z.number().min(0),
-      })))
-      .mutation(async ({ input }) => {
-        const { bulkUpdateInventory } = await import("./_core/inventorySync");
-        const results = await bulkUpdateInventory(input);
-        return { success: true, updatedCount: results.length, results };
-      }),
-
-    resetStats: adminProcedure.mutation(async () => {
-      try {
-        await db.executeRaw(`UPDATE inventory SET quantityInStock = 100, reorderLevel = 10`);
-        return { success: true, message: "All stats have been reset" };
-      } catch (error) {
-        console.error("Reset stats error:", error);
-        throw new TRPCError({ code: 'INTERNAL_SERVER_ERROR', message: 'Failed to reset stats' });
+        await db.update(inventory)
+          .set({ quantityInStock: newQuantity, updatedAt: new Date() })
+          .where(eq(inventory.id, inv.id));
       }
-    }),
+    }
 
-    resetSelected: adminProcedure
-      .input(z.object({
-        resetOrders: z.boolean().optional(),
-        resetQuotations: z.boolean().optional(),
-        resetReviews: z.boolean().optional(),
-        resetCartItems: z.boolean().optional(),
-        resetInventory: z.boolean().optional(),
-      }))
-      .mutation(async ({ input }) => {
+    // Mark order as inventory deducted
+    await db.update(orders)
+      .set({ inventoryDeducted: true, updatedAt: new Date() })
+      .where(eq(orders.id, orderId));
 
-
-        try {
-          // Customer order history is shared with My Account. It must never be
-          // erased from an admin dashboard reset.
-         if (input.resetQuotations) {
-  try {
-    await db.executeRaw(`DELETE FROM quotations`);
-  } catch (e) {
+    return true;
+  } catch (error) {
+    console.error("[Inventory] Error deducting inventory:", error);
+    return false;
   }
 }
-         if (input.resetReviews) {
+
+export async function restoreInventoryForOrder(orderId: number): Promise<boolean> {
+  const db = await getDb();
+  if (!db) { console.warn("[Database] Cannot restore inventory: database not available"); return false; }
+
   try {
-    await db.executeRaw(`DELETE FROM reviews`);
-  } catch (e) {
+    // Get order items
+    const items = await db.select().from(orderItems).where(eq(orderItems.orderId, orderId));
+    
+    if (items.length === 0) {
+      console.warn("[Inventory] No items found for order", orderId);
+      return false;
+    }
+
+    // Restore inventory for each item
+    for (const item of items) {
+      const currentInventory = await db.select().from(inventory).where(eq(inventory.productId, item.productId));
+      
+      if (currentInventory.length > 0) {
+        const inv = currentInventory[0];
+        const newQuantity = inv.quantityInStock + item.quantity;
+        
+        await db.update(inventory)
+          .set({ quantityInStock: newQuantity, updatedAt: new Date() })
+          .where(eq(inventory.id, inv.id));
+      }
+    }
+
+    // Mark order as inventory not deducted
+    await db.update(orders)
+      .set({ inventoryDeducted: false, updatedAt: new Date() })
+      .where(eq(orders.id, orderId));
+
+    return true;
+  } catch (error) {
+    console.error("[Inventory] Error restoring inventory:", error);
+    return false;
   }
 }
-          if (input.resetCartItems) {
-            await db.executeRaw(`DELETE FROM cart_items`);
-          }
-          if (input.resetInventory) {
-            await db.executeRaw(`UPDATE inventory SET quantityInStock = 100, reorderLevel = 10`);
-          }
-          return { success: true, message: 'Selected data has been reset' };
-        } catch (error) {
-          console.error('Reset selected error:', error);
-          throw new TRPCError({ code: 'INTERNAL_SERVER_ERROR', message: 'Failed to reset selected data' });
-        }
-      }),
-  }),
 
-  reviews: router({
-    create: protectedProcedure
-      .input(z.object({
-        productId: z.number(),
-        orderId: z.number(),
-        rating: z.number().min(1).max(5),
-        title: z.string().min(1).max(255),
-        content: z.string().min(1),
-      }))
-      .mutation(async ({ input, ctx }) => {
-     try {
-  await db.createReview({
-    productId: input.productId,
-    customerId: ctx.user.id,
-    orderId: input.orderId,
-    rating: input.rating,
-    title: input.title,
-    content: input.content,
+
+// ========================
+// ADVANCED ANALYTICS
+// ========================
+
+export async function getRevenueByDate(days: number = 30) {
+  const db = await getDb();
+  if (!db) return [];
+  
+  const startDate = new Date();
+  startDate.setDate(startDate.getDate() - days);
+  
+  const result = await db.select({
+    date: sql<string>`DATE(createdAt)`,
+    revenue: sql<string>`COALESCE(SUM(totalAmount), 0)`,
+    orderCount: sql<number>`COUNT(*)`,
+  }).from(orders)
+    .where(sql`createdAt >= ${startDate} AND orderStatus = 'delivered'`)
+    .groupBy(sql`DATE(createdAt)`)
+    .orderBy(sql`DATE(createdAt)`);
+  
+  return result;
+}
+
+export async function getTopProducts(limit: number = 10) {
+  const db = await getDb();
+  if (!db) return [];
+  
+  const result = await db.select({
+    productId: orderItems.productId,
+    productName: products.name,
+    partNumber: products.partNumber,
+    totalSold: sql<number>`SUM(${orderItems.quantity})`,
+    revenue: sql<string>`SUM(${orderItems.totalPrice})`,
+  }).from(orderItems)
+    .innerJoin(products, sql`${orderItems.productId} = ${products.id}`)
+    .innerJoin(orders, sql`${orderItems.orderId} = ${orders.id}`)
+  .where(eq(orders.orderStatus, "delivered"))
+    .groupBy(orderItems.productId, products.name, products.partNumber)
+    .orderBy(sql`SUM(${orderItems.quantity}) DESC`)
+    .limit(limit);
+  
+  return result;
+}
+
+// Profit is calculated only from delivered orders. New orders carry a cost
+// snapshot per item; for older orders we use the current product cost as an
+// estimate and clearly count any item whose cost is still unknown.
+export async function getProfitDashboard(days: number | null = 30) {
+  const db = await getDb();
+  if (!db) throw new Error("Database is unavailable");
+
+  const startDate = days === null ? null : new Date(Date.now() - days * 24 * 60 * 60 * 1000);
+  const conditions = [eq(orders.orderStatus, "delivered")];
+  if (startDate) conditions.push(gte(orders.deliveredAt, startDate));
+  const deliveredOrders = await db.select().from(orders).where(and(...conditions)).orderBy(desc(orders.deliveredAt));
+
+  const totals = {
+    totalRevenue: 0, productRevenue: 0, retailRevenue: 0, wholesaleRevenue: 0,
+    costOfGoods: 0, shippingExpense: 0, razorpayFees: 0,
+    deliveredOrders: deliveredOrders.length, missingPurchaseCostItems: 0, missingRazorpayFeeOrders: 0,
+  };
+  const productProfit = new Map<number, { name: string; quantity: number; revenue: number; cost: number; profit: number }>();
+
+  for (const order of deliveredOrders) {
+    const isWholesale = Boolean(order.createdBySalesRepId);
+    totals.totalRevenue += Number(order.totalAmount || 0);
+    totals.shippingExpense += Number(order.manualShippingCharge ?? order.shippingCost ?? 0);
+    totals.razorpayFees += Number(order.razorpayFee ?? 0);
+    if (order.paymentMethod === "razorpay" && order.razorpayFee === null) totals.missingRazorpayFeeOrders += 1;
+
+    const items = await db.select({
+      productId: orderItems.productId, quantity: orderItems.quantity, totalPrice: orderItems.totalPrice,
+      purchaseCost: orderItems.purchaseCost, productName: products.name, currentPurchaseCost: products.purchaseCost,
+    }).from(orderItems).leftJoin(products, eq(orderItems.productId, products.id)).where(eq(orderItems.orderId, order.id));
+
+    for (const item of items) {
+      const revenue = Number(item.totalPrice || 0);
+      const unitCost = item.purchaseCost ?? item.currentPurchaseCost;
+      const costKnown = unitCost !== null && unitCost !== undefined;
+      const cost = costKnown ? Number(unitCost) * item.quantity : 0;
+      totals.productRevenue += revenue;
+      totals.costOfGoods += cost;
+      if (isWholesale) totals.wholesaleRevenue += revenue;
+      else totals.retailRevenue += revenue;
+      if (!costKnown) totals.missingPurchaseCostItems += 1;
+
+      const existing = productProfit.get(item.productId) || { name: item.productName || `Product #${item.productId}`, quantity: 0, revenue: 0, cost: 0, profit: 0 };
+      existing.quantity += item.quantity;
+      existing.revenue += revenue;
+      existing.cost += cost;
+      existing.profit += revenue - cost;
+      productProfit.set(item.productId, existing);
+    }
+  }
+
+  const grossProfit = totals.productRevenue - totals.costOfGoods;
+  return {
+    periodDays: days, ...totals, grossProfit,
+    netProfit: totals.totalRevenue - totals.costOfGoods - totals.shippingExpense - totals.razorpayFees,
+    topProducts: Array.from(productProfit.values()).sort((a, b) => b.profit - a.profit).slice(0, 10),
+  };
+}
+
+export async function getSalesmanCommissionReport(days: number | null = 30) {
+  const db = await getDb();
+  if (!db) throw new Error("Database is unavailable");
+
+  const startDate = days === null ? null : new Date(Date.now() - days * 24 * 60 * 60 * 1000);
+  const conditions = [eq(orders.orderStatus, "delivered")];
+  if (startDate) conditions.push(gte(orders.deliveredAt, startDate));
+
+  const rows = await db.select({
+    salesmanId: orders.createdBySalesRepId,
+    salesmanName: users.name,
+    salesmanEmail: users.email,
+    orderAmount: orders.totalAmount,
+    commissionAmount: orders.salesmanCommissionAmount,
+    commissionPaidAt: orders.salesmanCommissionPaidAt,
+  }).from(orders)
+    .leftJoin(users, eq(orders.createdBySalesRepId, users.id))
+    .where(and(...conditions));
+
+  const report = new Map<number, {
+    salesmanId: number;
+    name: string;
+    email: string | null;
+    deliveredOrders: number;
+    salesAmount: number;
+    payableCommission: number;
+    paidCommission: number;
+  }>();
+
+  for (const row of rows) {
+    if (!row.salesmanId || row.commissionAmount === null || row.commissionAmount === undefined) continue;
+    const existing = report.get(row.salesmanId) || {
+      salesmanId: row.salesmanId,
+      name: row.salesmanName || "Unknown salesman",
+      email: row.salesmanEmail || null,
+      deliveredOrders: 0,
+      salesAmount: 0,
+      payableCommission: 0,
+      paidCommission: 0,
+    };
+
+    existing.deliveredOrders += 1;
+    existing.salesAmount += Number(row.orderAmount || 0);
+    if (row.commissionPaidAt) existing.paidCommission += Number(row.commissionAmount || 0);
+    else existing.payableCommission += Number(row.commissionAmount || 0);
+    report.set(row.salesmanId, existing);
+  }
+
+  const salesmen = Array.from(report.values())
+    .map(person => ({
+      ...person,
+      totalCommission: person.payableCommission + person.paidCommission,
+    }))
+    .sort((a, b) => b.payableCommission - a.payableCommission);
+
+  return {
+    periodDays: days,
+    totalPayableCommission: salesmen.reduce((sum, person) => sum + person.payableCommission, 0),
+    totalPaidCommission: salesmen.reduce((sum, person) => sum + person.paidCommission, 0),
+    totalCommission: salesmen.reduce((sum, person) => sum + person.totalCommission, 0),
+    salesmen,
+  };
+}
+
+// This returns every salesman order with its product-wise commission snapshot.
+export async function getSalesmanCommissionOrders(input: { salesmanId?: number; days?: number | null } = {}) {
+  const db = await getDb();
+  if (!db) throw new Error("Database is unavailable");
+
+  const days = input.days === undefined ? null : input.days;
+  const startDate = days === null ? null : new Date(Date.now() - days * 24 * 60 * 60 * 1000);
+  const conditions = [sql`createdBySalesRepId IS NOT NULL`];
+  if (input.salesmanId) conditions.push(eq(orders.createdBySalesRepId, input.salesmanId));
+  if (startDate) conditions.push(gte(orders.createdAt, startDate));
+
+  const rows = await db.select({
+    id: orders.id,
+    orderNumber: orders.orderNumber,
+    shopName: orders.shopName,
+    customerName: orders.customerName,
+    customerPhone: orders.customerPhone,
+    orderAmount: orders.totalAmount,
+    orderStatus: orders.orderStatus,
+    createdAt: orders.createdAt,
+    deliveredAt: orders.deliveredAt,
+    salesmanId: orders.createdBySalesRepId,
+    salesmanName: users.name,
+    salesmanEmail: users.email,
+    commissionRate: orders.salesmanCommissionRate,
+    commissionAmount: orders.salesmanCommissionAmount,
+    commissionPaidAt: orders.salesmanCommissionPaidAt,
+  }).from(orders)
+    .leftJoin(users, eq(orders.createdBySalesRepId, users.id))
+    .where(and(...conditions))
+    .orderBy(desc(orders.createdAt));
+
+  return Promise.all(rows.map(async order => {
+    const items = await db.select({
+      productId: orderItems.productId,
+      productName: products.name,
+      partNumber: products.partNumber,
+      quantity: orderItems.quantity,
+      unitPrice: orderItems.unitPrice,
+      salesmanCommissionPercent: orderItems.salesmanCommissionPercent,
+      salesmanCommissionPerUnit: orderItems.salesmanCommissionPerUnit,
+      salesmanCommissionAmount: orderItems.salesmanCommissionAmount,
+    }).from(orderItems)
+      .leftJoin(products, eq(orderItems.productId, products.id))
+      .where(eq(orderItems.orderId, order.id));
+
+    const commissionStatus = order.orderStatus === "cancelled"
+      ? "cancelled"
+      : order.orderStatus !== "delivered"
+        ? "pending"
+        : order.commissionPaidAt
+          ? "paid"
+          : "payable";
+
+    return { ...order, items, commissionStatus };
+  }));
+}
+
+// This only records a manual settlement already made by the admin.
+// It never initiates a bank, UPI, or other financial transfer.
+export async function markSalesmanCommissionPaid(orderId: number) {
+  const database = await getDb();
+  if (!database) throw new Error("Database is unavailable");
+
+  const result = await database.select({
+    id: orders.id,
+    orderStatus: orders.orderStatus,
+    createdBySalesRepId: orders.createdBySalesRepId,
+    commissionAmount: orders.salesmanCommissionAmount,
+    commissionPaidAt: orders.salesmanCommissionPaidAt,
+  }).from(orders).where(eq(orders.id, orderId)).limit(1);
+  const order = result[0];
+
+  if (!order || !order.createdBySalesRepId) throw new Error("Salesman order not found");
+  if (order.orderStatus !== "delivered") throw new Error("Commission can be marked paid only after delivery");
+  if (order.commissionAmount === null || Number(order.commissionAmount) <= 0) throw new Error("This order has no commission to settle");
+  if (order.commissionPaidAt) return { success: true, alreadyPaid: true };
+
+  await database.update(orders)
+    .set({ salesmanCommissionPaidAt: new Date(), updatedAt: new Date() } as any)
+    .where(eq(orders.id, orderId));
+  return { success: true, alreadyPaid: false };
+}
+
+
+export async function getOrderStatusBreakdown() {
+  const db = await getDb();
+  if (!db) return {};
+  
+  const result = await db.select({
+    status: orders.orderStatus,
+    count: sql<number>`COUNT(*)`,
+  }).from(orders)
+    .groupBy(orders.orderStatus);
+  
+  const breakdown: Record<string, number> = {};
+  result.forEach(r => {
+    breakdown[r.status] = r.count;
+  });
+  
+  return breakdown;
+}
+
+export async function getPaymentMethodBreakdown() {
+  const db = await getDb();
+  if (!db) return {};
+  
+  const result = await db.select({
+    method: orders.paymentMethod,
+    count: sql<number>`COUNT(*)`,
+    revenue: sql<string>`SUM(totalAmount)`,
+  }).from(orders)
+    .where(eq(orders.paymentStatus, 'completed'))
+    .groupBy(orders.paymentMethod);
+  
+  const breakdown: Record<string, { count: number; revenue: number }> = {};
+  result.forEach(r => {
+    breakdown[r.method] = { count: r.count, revenue: Number(r.revenue || 0) };
+  });
+  
+  return breakdown;
+}
+
+export async function getLowStockProducts(threshold: number = 10) {
+  const db = await getDb();
+  if (!db) return [];
+  
+  const result = await db.select({
+    id: products.id,
+    name: products.name,
+    partNumber: products.partNumber,
+    basePrice: products.basePrice,
+    stock: inventory.quantityInStock,
+    moq: inventory.minimumOrderQuantity,
+  }).from(products)
+    .innerJoin(inventory, sql`${products.id} = ${inventory.productId}`)
+    .where(sql`${inventory.quantityInStock} <= ${threshold} AND ${products.isActive} = true`)
+    .orderBy(sql`${inventory.quantityInStock} ASC`);
+  
+  return result;
+}
+
+export async function getCustomerMetrics() {
+  const db = await getDb();
+  if (!db) return { newCustomers: 0, repeatCustomers: 0, totalRevenue: 0 };
+  
+  const thirtyDaysAgo = new Date();
+  thirtyDaysAgo.setDate(thirtyDaysAgo.getDate() - 30);
+  
+  const [newCustomers] = await db.select({ count: sql<number>`COUNT(DISTINCT userId)` })
+    .from(orders)
+    .where(sql`createdAt >= ${thirtyDaysAgo}`);
+  
+  const [repeatCustomers] = await db.select({ count: sql<number>`COUNT(DISTINCT userId)` })
+    .from(orders)
+    .where(sql`userId IN (SELECT userId FROM orders GROUP BY userId HAVING COUNT(*) > 1)`);
+  
+  const [revenue] = await db.select({ total: sql<string>`COALESCE(SUM(totalAmount), 0)` })
+    .from(orders)
+    .where(sql`createdAt >= ${thirtyDaysAgo} AND paymentStatus = 'completed'`);
+  
+  return {
+    newCustomers: newCustomers?.count || 0,
+    repeatCustomers: repeatCustomers?.count || 0,
+    totalRevenue: Number(revenue?.total || 0),
+  };
+}
+
+
+// ========================
+// INVENTORY MANAGEMENT
+// ========================
+
+export async function adjustInventory(
+  productId: number,
+  quantityChange: number,
+  movementType: 'purchase' | 'sale' | 'adjustment' | 'return' | 'damage',
+  reason?: string,
+  performedBy?: number,
+  orderId?: number,
+  notes?: string
+) {
+  const db = await getDb();
+  if (!db) return null;
+
+  try {
+    // Get current inventory
+    const [current] = await db.select().from(inventory).where(eq(inventory.productId, productId));
+    if (!current) throw new Error("Product inventory not found");
+
+    const previousQty = current.quantityInStock;
+    const newQty = Math.max(0, previousQty + quantityChange);
+
+    // Update inventory
+    await db.update(inventory)
+      .set({ quantityInStock: newQty, updatedAt: new Date() })
+      .where(eq(inventory.productId, productId));
+
+    // Log movement
+    await db.insert(inventoryMovement).values({
+      productId,
+      quantityChanged: quantityChange,
+      movementType,
+      reason,
+      previousQuantity: previousQty,
+      newQuantity: newQty,
+      performedBy,
+      orderId,
+      notes,
+    });
+
+    return { previousQty, newQty, success: true };
+  } catch (error) {
+    console.error("[Inventory] Adjustment failed:", error);
+    return null;
+  }
+}
+
+export async function getInventoryWithMovement(productId: number) {
+  const db = await getDb();
+  if (!db) return null;
+
+  const [inv] = await db.select().from(inventory).where(eq(inventory.productId, productId));
+  if (!inv) return null;
+
+  const movements = await db.select()
+    .from(inventoryMovement)
+    .where(eq(inventoryMovement.productId, productId))
+    .orderBy(desc(inventoryMovement.createdAt))
+    .limit(50);
+
+  return { inventory: inv, movements };
+}
+
+export async function getAllInventoryWithStatus() {
+  const db = await getDb();
+  if (!db) return [];
+
+  const result = await db.select({
+    id: inventory.id,
+    productId: inventory.productId,
+    productName: products.name,
+    partNumber: products.partNumber,
+    purchaseCost: products.purchaseCost,
+    basePrice: products.basePrice,
+    counterPrice: products.counterPrice,
+    quantityInStock: inventory.quantityInStock,
+    minimumOrderQuantity: inventory.minimumOrderQuantity,
+    reorderLevel: inventory.reorderLevel,
+    warehouseLocation: inventory.warehouseLocation,
+    lastRestockedAt: inventory.lastRestockedAt,
+    status: sql`CASE 
+      WHEN ${inventory.quantityInStock} = 0 THEN 'out_of_stock'
+      WHEN ${inventory.quantityInStock} <= ${inventory.reorderLevel} THEN 'low_stock'
+      ELSE 'in_stock'
+    END`,
+  }).from(inventory)
+    .innerJoin(products, eq(inventory.productId, products.id))
+    .where(eq(products.isActive, true))
+    .orderBy(inventory.quantityInStock);
+
+  return result;
+}
+
+export async function getInventoryMovementHistory(productId?: number, limit: number = 100) {
+  const db = await getDb();
+  if (!db) return [];
+
+  const baseQuery = db.select({
+    id: inventoryMovement.id,
+    productId: inventoryMovement.productId,
+    productName: products.name,
+    partNumber: products.partNumber,
+    quantityChanged: inventoryMovement.quantityChanged,
+    movementType: inventoryMovement.movementType,
+    reason: inventoryMovement.reason,
+    previousQuantity: inventoryMovement.previousQuantity,
+    newQuantity: inventoryMovement.newQuantity,
+    performedBy: inventoryMovement.performedBy,
+    orderId: inventoryMovement.orderId,
+    notes: inventoryMovement.notes,
+    createdAt: inventoryMovement.createdAt,
+  }).from(inventoryMovement)
+    .innerJoin(products, eq(inventoryMovement.productId, products.id));
+
+  if (productId) {
+    return baseQuery.where(eq(inventoryMovement.productId, productId))
+      .orderBy(desc(inventoryMovement.createdAt))
+      .limit(limit);
+  }
+
+  return baseQuery.orderBy(desc(inventoryMovement.createdAt)).limit(limit);
+}
+
+export async function getLowStockSummary() {
+  const db = await getDb();
+  if (!db) return { total: 0, critical: 0, low: 0 };
+
+  const [result] = await db.select({
+    total: sql<number>`COUNT(*)`,
+    critical: sql<number>`SUM(CASE WHEN ${inventory.quantityInStock} = 0 THEN 1 ELSE 0 END)`,
+    low: sql<number>`SUM(CASE WHEN ${inventory.quantityInStock} > 0 AND ${inventory.quantityInStock} <= ${inventory.reorderLevel} THEN 1 ELSE 0 END)`,
+  }).from(inventory)
+    .innerJoin(products, eq(inventory.productId, products.id))
+    .where(eq(products.isActive, true));
+
+  return {
+    total: result?.total || 0,
+    critical: result?.critical || 0,
+    low: result?.low || 0,
+  };
+}
+
+export async function updateReorderLevel(productId: number, newReorderLevel: number) {
+  const db = await getDb();
+  if (!db) return false;
+
+  await db.update(inventory)
+    .set({ reorderLevel: newReorderLevel, updatedAt: new Date() })
+    .where(eq(inventory.productId, productId));
+
+  return true;
+}
+
+
+// ========================
+// CUSTOMER MANAGEMENT FUNCTIONS
+// ========================
+
+export async function getAllCustomers(filters?: {
+  search?: string;
+  segment?: string;
+  role?: string;
+  limit?: number;
+  offset?: number;
+}) {
+  const db = await getDb();
+  if (!db) return [];
+
+  const limit = filters?.limit || 50;
+  const offset = filters?.offset || 0;
+
+  return await db
+    .select({
+      id: users.id,
+      name: users.name,
+      email: users.email,
+      businessName: users.businessName,
+      businessPhone: users.businessPhone,
+      role: users.role,
+      createdAt: users.createdAt,
+      lastSignedIn: users.lastSignedIn,
+    })
+    .from(users)
+    .where(and(
+      or(eq(users.role, "user"), eq(users.role, "dealer")),
+      filters?.search ? or(
+        like(users.name, `%${filters.search}%`),
+        like(users.email, `%${filters.search}%`),
+        like(users.businessName, `%${filters.search}%`)
+      ) : undefined
+    ))
+    .limit(limit)
+    .offset(offset);
+}
+
+export async function getCustomerDetail(customerId: number) {
+  const db = await getDb();
+  if (!db) return null;
+
+  const customerList = await db
+    .select()
+    .from(users)
+    .where(eq(users.id, customerId))
+    .limit(1);
+
+  const customer = customerList.length > 0 ? customerList[0] : null;
+  if (!customer) return null;
+
+  // Get customer orders
+  const customerOrders = await db
+    .select({
+      id: orders.id,
+      orderNumber: orders.orderNumber,
+      totalAmount: orders.totalAmount,
+      orderStatus: orders.orderStatus,
+      createdAt: orders.createdAt,
+    })
+    .from(orders)
+    .where(eq(orders.userId, customerId))
+    .orderBy(desc(orders.createdAt))
+    .limit(20);
+
+  // Get customer segment
+  const segmentList = await db
+    .select()
+    .from(customerSegments)
+    .where(eq(customerSegments.customerId, customerId))
+    .limit(1);
+  const segment = segmentList.length > 0 ? segmentList[0] : null;
+
+  // Get recent notes
+  const notes = await db
+    .select()
+    .from(customerNotes)
+    .where(eq(customerNotes.customerId, customerId))
+    .orderBy(desc(customerNotes.createdAt))
+    .limit(10);
+
+  return {
+    ...customer,
+    orders: customerOrders,
+    segment,
+    notes,
+  };
+}
+
+export async function getCustomerAnalytics(customerId: number) {
+  const db = await getDb();
+  if (!db) return null;
+
+  const orderList = await db
+    .select({
+      totalAmount: orders.totalAmount,
+      createdAt: orders.createdAt,
+    })
+    .from(orders)
+    .where(eq(orders.userId, customerId));
+
+  const totalSpent = orderList.reduce((sum, o) => sum + parseFloat(o.totalAmount.toString()), 0);
+  const orderCount = orderList.length;
+  const avgOrderValue = orderCount > 0 ? totalSpent / orderCount : 0;
+  const lastOrderDate = orderList.length > 0 ? orderList[0].createdAt : null;
+  const daysSinceLastOrder = lastOrderDate
+    ? Math.floor((Date.now() - lastOrderDate.getTime()) / (1000 * 60 * 60 * 24))
+    : null;
+
+  return {
+    totalSpent,
+    orderCount,
+    avgOrderValue,
+    lastOrderDate,
+    daysSinceLastOrder,
+  };
+}
+
+export async function addCustomerNote(
+  customerId: number,
+  adminId: number,
+  noteData: {
+    noteType: string;
+    subject?: string;
+    content: string;
+    isInternal?: boolean;
+  }
+) {
+  const db = await getDb();
+  if (!db) return undefined;
+
+  const result = await db.insert(customerNotes).values({
+    customerId,
+    adminId,
+    noteType: noteData.noteType as any,
+    subject: noteData.subject,
+    content: noteData.content,
+    isInternal: noteData.isInternal ?? true,
   });
 
-  return { success: true };
-} catch (error: any) {
-  console.error("Review database error:", error);
+  return result;
+}
 
-  throw new TRPCError({
-    code: "INTERNAL_SERVER_ERROR",
-    message:
-      error?.cause?.sqlMessage ||
-      error?.cause?.message ||
-      "Review save nahi ho saka.",
-  });
-}   
-      }),
+export async function updateCustomerSegment(
+  customerId: number,
+  segment: string,
+  reason?: string
+) {
+  const db = await getDb();
+  if (!db) return false;
 
-    getProductReviews: publicProcedure
-      .input(z.number())
-      .query(async ({ input }) => db.getProductReviews(input, true)),
+  const analytics = await getCustomerAnalytics(customerId);
+  if (!analytics) return false;
 
-    getProductRating: publicProcedure
-      .input(z.number())
-      .query(async ({ input }) => db.getProductRating(input)),
+  const result = await db
+    .insert(customerSegments)
+    .values({
+      customerId,
+      segment: segment as any,
+      reason,
+      totalSpent: String(analytics.totalSpent) as any,
+      orderCount: analytics.orderCount,
+      lastOrderDate: analytics.lastOrderDate,
+      avgOrderValue: String(analytics.avgOrderValue) as any,
+      daysSinceLastOrder: analytics.daysSinceLastOrder,
+    })
+    .onDuplicateKeyUpdate({
+      set: {
+        segment: segment as any,
+        reason,
+        totalSpent: String(analytics.totalSpent) as any,
+        orderCount: analytics.orderCount,
+        lastOrderDate: analytics.lastOrderDate,
+        avgOrderValue: String(analytics.avgOrderValue) as any,
+        daysSinceLastOrder: analytics.daysSinceLastOrder,
+        updatedAt: new Date(),
+      },
+    });
 
-    getCustomerReviews: protectedProcedure
-      .query(async ({ ctx }) => db.getCustomerReviews(ctx.user.id)),
+  return true;
+}
 
-    approveReview: adminProcedure
-      .input(z.number())
-      .mutation(async ({ input }) => {
-        const success = await db.approveReview(input);
-        return { success };
-      }),
+export async function getCustomersBySegment(segment: string) {
+  const db = await getDb();
+  if (!db) return [];
 
-    deleteReview: adminProcedure
-      .input(z.number())
-      .mutation(async ({ input }) => {
-        const success = await db.deleteReview(input);
-        return { success };
-      }),
+  return await db
+    .select({
+      id: users.id,
+      name: users.name,
+      email: users.email,
+      businessName: users.businessName,
+      segment: customerSegments.segment,
+      totalSpent: customerSegments.totalSpent,
+      orderCount: customerSegments.orderCount,
+    })
+    .from(customerSegments)
+    .innerJoin(users, eq(customerSegments.customerId, users.id))
+    .where(eq(customerSegments.segment, segment as any));
+}
 
-    getAllReviews: adminProcedure
-      .query(async () => db.getAllReviews()),
-  }),
+export async function getCustomerNotes(customerId: number, limit = 50) {
+  const db = await getDb();
+  if (!db) return [];
 
-  orderTracking: router({
-    getTimeline: protectedProcedure
-      .input(z.number())
-      .query(async ({ input, ctx }) => {
-        const order = await db.getOrderById(input);
-        if (!order || (order.userId !== ctx.user.id && ctx.user.role !== 'admin')) {
-          throw new TRPCError({ code: 'FORBIDDEN' });
-        }
-        return db.getOrderTimeline(input);
-      }),
+  return await db
+    .select({
+      id: customerNotes.id,
+      noteType: customerNotes.noteType,
+      subject: customerNotes.subject,
+      content: customerNotes.content,
+      adminName: users.name,
+      createdAt: customerNotes.createdAt,
+    })
+    .from(customerNotes)
+    .innerJoin(users, eq(customerNotes.adminId, users.id))
+    .where(eq(customerNotes.customerId, customerId))
+    .orderBy(desc(customerNotes.createdAt))
+    .limit(limit);
+}
 
-    getTracking: protectedProcedure
-      .input(z.number())
-      .query(async ({ input, ctx }) => {
-        const order = await db.getOrderById(input);
-        if (!order || (order.userId !== ctx.user.id && ctx.user.role !== 'admin')) {
-          throw new TRPCError({ code: 'FORBIDDEN' });
-        }
-        return db.getOrderTracking(input);
-      }),
+// ========================
+// REVIEWS & RATINGS
+// ========================
 
-    updateStatus: adminProcedure
-      .input(z.object({
-        orderId: z.number(),
-        status: z.string(),
-        notes: z.string().optional(),
-        trackingNumber: z.string().optional(),
-      }))
-      .mutation(async ({ input, ctx }) => {
-        const success = await db.updateOrderStatus(input.orderId, input.status, input.trackingNumber);
-        await db.createOrderTracking({
-          orderId: input.orderId,
-          status: input.status,
-          statusChangedBy: ctx.user.id,
-          notes: input.notes,
-          trackingNumber: input.trackingNumber,
-        });
-        return { success };
-      }),
-  }),
+export async function createReview(input: {
+  productId: number;
+  customerId: number;
+  orderId: number;
+  rating: number;
+  title: string;
+  content: string;
+}) {
+  const db = await getDb();
+  if (!db) return undefined;
+  return await db.insert(reviews).values(input);
+}
 
+export async function getProductReviews(productId: number, approvedOnly = true) {
+  const db = await getDb();
+  if (!db) return [];
+  const conditions = [eq(reviews.productId, productId)];
+  if (approvedOnly) conditions.push(eq(reviews.isApproved, true));
+  return await db
+    .select({
+      id: reviews.id,
+      rating: reviews.rating,
+      title: reviews.title,
+      content: reviews.content,
+      customerName: users.name,
+      createdAt: reviews.createdAt,
+      helpfulCount: reviews.helpfulCount,
+    })
+    .from(reviews)
+    .innerJoin(users, eq(reviews.customerId, users.id))
+    .where(and(...conditions))
+    .orderBy(desc(reviews.createdAt));
+}
+
+export async function getProductRating(productId: number) {
+  const db = await getDb();
+  if (!db) return undefined;
+  const result = await db
+    .select({
+      avgRating: sql<number>`AVG(${reviews.rating})`,
+      totalReviews: sql<number>`COUNT(*)`,
+    })
+    .from(reviews)
+    .where(and(eq(reviews.productId, productId), eq(reviews.isApproved, true)));
+  return result[0];
+}
+
+export async function getCustomerReviews(customerId: number) {
+  const db = await getDb();
+  if (!db) return [];
+  return await db
+    .select({
+      id: reviews.id,
+      productId: reviews.productId,
+      productName: products.name,
+      rating: reviews.rating,
+      title: reviews.title,
+      content: reviews.content,
+      isApproved: reviews.isApproved,
+      createdAt: reviews.createdAt,
+    })
+    .from(reviews)
+    .innerJoin(products, eq(reviews.productId, products.id))
+    .where(eq(reviews.customerId, customerId))
+    .orderBy(desc(reviews.createdAt));
+}
+
+export async function approveReview(reviewId: number) {
+  const db = await getDb();
+  if (!db) return false;
+  await db.update(reviews).set({ isApproved: true }).where(eq(reviews.id, reviewId));
+  return true;
+}
+
+export async function deleteReview(reviewId: number) {
+  const db = await getDb();
+  if (!db) return false;
+  await db.delete(reviews).where(eq(reviews.id, reviewId));
+  return true;
+}
+
+export async function getAllReviews() {
+  const db = await getDb();
+  if (!db) return [];
+  return await db
+    .select({
+      id: reviews.id,
+      productId: reviews.productId,
+      productName: products.name,
+      customerId: reviews.customerId,
+      customerName: users.name,
+      rating: reviews.rating,
+      title: reviews.title,
+      content: reviews.content,
+      isApproved: reviews.isApproved,
+      createdAt: reviews.createdAt,
+    })
+    .from(reviews)
+    .innerJoin(products, eq(reviews.productId, products.id))
+    .innerJoin(users, eq(reviews.customerId, users.id))
+    .orderBy(desc(reviews.createdAt));
+}
+
+// ========================
+// ORDER TRACKING
+// ========================
+
+export async function createOrderTracking(input: {
+  orderId: number;
+  status: string;
+  statusChangedBy?: number;
+  notes?: string;
+  estimatedDeliveryDate?: Date;
+  trackingNumber?: string;
+}) {
+  const db = await getDb();
+  if (!db) return undefined;
+  return await db.insert(orderTracking).values(input as any);
+}
+
+export async function getOrderTracking(orderId: number) {
+  const db = await getDb();
+  if (!db) return [];
+  return await db
+    .select({
+      id: orderTracking.id,
+      status: orderTracking.status,
+      notes: orderTracking.notes,
+      estimatedDeliveryDate: orderTracking.estimatedDeliveryDate,
+      trackingNumber: orderTracking.trackingNumber,
+      createdAt: orderTracking.createdAt,
+      changedByName: users.name,
+    })
+    .from(orderTracking)
+    .leftJoin(users, eq(orderTracking.statusChangedBy, users.id))
+    .where(eq(orderTracking.orderId, orderId))
+    .orderBy(desc(orderTracking.createdAt));
+}
+
+
+
+export async function getOrderTimeline(orderId: number) {
+  const db = await getDb();
+  if (!db) return [];
+  return await db
+    .select({
+      status: orderTracking.status,
+      createdAt: orderTracking.createdAt,
+      notes: orderTracking.notes,
+      trackingNumber: orderTracking.trackingNumber,
+      estimatedDeliveryDate: orderTracking.estimatedDeliveryDate,
+    })
+    .from(orderTracking)
+    .where(eq(orderTracking.orderId, orderId))
+    .orderBy(asc(orderTracking.createdAt));
+}
+
+
+
+// ========================
+// CUSTOMER FUNCTIONS (Simple Email/Password Auth)
+// ========================
+
+export async function getCustomerByEmail(email: string) {
+  const db = await getDb();
+  if (!db) return null;
+
+  const result = await db
+    .select()
+    .from(users)
+    .where(eq(users.email, email))
+    .limit(1);
+
+  return result.length > 0 ? result[0] : null;
+}
+// OLD EMAIL+PASSWORD SYSTEM - Will be removed after migration
+export async function createCustomer(data: {
+  email: string;
+  passwordHash: string;
+  phone?: string;
+  name?: string;
+}): Promise<any> {
+  const db = await getDb();
+  if (!db) throw new Error("Database not available");
+
+  const openId = `customer_${Date.now()}`;
+
+  await db.insert(users).values({
+  openId,
+  email: data.email,
+  name: data.name ?? null,
+  businessPhone: data.phone ?? null,
+  passwordHash: data.passwordHash,
+  loginMethod: "email_password",
+  role: "user",
+  lastSignedIn: new Date(),
 });
-export type AppRouter = typeof appRouter;
+
+  const user = await getUserByEmail(data.email);
+  return user;
+}
+export async function getCustomerById(id: number): Promise<any> {
+  return await getUserById(id);
+}
