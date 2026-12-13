@@ -28,6 +28,7 @@ type BillLine = {
   purchaseCost: number;
   stock?: number;
 };
+type SelectedCounterCustomer = { key: string; name: string; phone: string };
 
 const money = (amount: number) => `₹${Number(amount || 0).toLocaleString("en-IN", { maximumFractionDigits: 2 })}`;
 const rounded = (amount: number) => Math.round((amount + Number.EPSILON) * 100) / 100;
@@ -81,6 +82,16 @@ export default function CounterBilling() {
   const products = trpc.counterBilling.products.useQuery(undefined, { enabled });
   const recent = trpc.counterBilling.recent.useQuery({ limit: 20 }, { enabled });
   const duePayments = trpc.counterBilling.duePayments.useQuery({ limit: 100 }, { enabled });
+  const [customerSearch, setCustomerSearch] = useState("");
+  const [selectedCustomer, setSelectedCustomer] = useState<SelectedCounterCustomer | null>(null);
+  const customerLookup = trpc.counterBilling.customerLookup.useQuery(
+    { search: customerSearch.trim() },
+    { enabled: enabled && customerSearch.trim().length >= 2 },
+  );
+  const selectedCustomerHistory = trpc.counterBilling.customerHistory.useQuery(
+    { phone: selectedCustomer?.phone || undefined, name: selectedCustomer?.name || undefined },
+    { enabled: enabled && Boolean(selectedCustomer) },
+  );
   const [reportDate, setReportDate] = useState(indiaDate);
   const [reportMonth, setReportMonth] = useState(() => indiaDate().slice(0, 7));
   const dateSummary = trpc.counterBilling.dateSummary.useQuery({ date: reportDate }, { enabled });
@@ -128,6 +139,8 @@ export default function CounterBilling() {
       }
       setLines([]);
       setCustomer({ name: "", phone: "", address: "", email: "", deliveryDate: "", quotationNumber: "", workDescription: "", notes: "" });
+      setCustomerSearch("");
+      setSelectedCustomer(null);
       setSaleType("counter");
       setPaymentMethod("cash");
       setAmountPaid("0");
@@ -139,6 +152,8 @@ export default function CounterBilling() {
         utils.counterBilling.monthSummary.invalidate(),
         utils.counterBilling.duePayments.invalidate(),
         utils.counterBilling.recent.invalidate(),
+        utils.counterBilling.customerLookup.invalidate(),
+        utils.counterBilling.customerHistory.invalidate(),
       ]);
     },
     onError: error => toast.error(error.message),
@@ -150,6 +165,8 @@ export default function CounterBilling() {
       setEditingBillId(null);
       setLines([]);
       setCustomer({ name: "", phone: "", address: "", email: "", deliveryDate: "", quotationNumber: "", workDescription: "", notes: "" });
+      setCustomerSearch("");
+      setSelectedCustomer(null);
       setSaleType("counter");
       setPaymentMethod("cash");
       setAmountPaid("0");
@@ -163,6 +180,8 @@ export default function CounterBilling() {
         utils.counterBilling.duePayments.invalidate(),
         utils.counterBilling.recent.invalidate(),
         utils.counterBilling.getBill.invalidate(),
+        utils.counterBilling.customerLookup.invalidate(),
+        utils.counterBilling.customerHistory.invalidate(),
       ]);
     },
     onError: error => toast.error(error.message),
@@ -174,6 +193,8 @@ export default function CounterBilling() {
       setLastBill(null);
       setLines([]);
       setCustomer({ name: "", phone: "", address: "", email: "", deliveryDate: "", quotationNumber: "", workDescription: "", notes: "" });
+      setCustomerSearch("");
+      setSelectedCustomer(null);
       setSaleType("counter");
       setPaymentMethod("cash");
       setAmountPaid("0");
@@ -187,6 +208,8 @@ export default function CounterBilling() {
         utils.counterBilling.duePayments.invalidate(),
         utils.counterBilling.recent.invalidate(),
         utils.counterBilling.getBill.invalidate(),
+        utils.counterBilling.customerLookup.invalidate(),
+        utils.counterBilling.customerHistory.invalidate(),
       ]);
     },
     onError: error => toast.error(error.message),
@@ -203,6 +226,8 @@ export default function CounterBilling() {
         utils.counterBilling.monthSummary.invalidate(),
         utils.counterBilling.recent.invalidate(),
         utils.counterBilling.getBill.invalidate(),
+        utils.counterBilling.customerLookup.invalidate(),
+        utils.counterBilling.customerHistory.invalidate(),
       ]);
     },
     onError: error => toast.error(error.message),
@@ -272,6 +297,8 @@ export default function CounterBilling() {
     setEditingBillId(null);
     setLines([]);
     setCustomer({ name: "", phone: "", address: "", email: "", deliveryDate: "", quotationNumber: "", workDescription: "", notes: "" });
+    setCustomerSearch("");
+    setSelectedCustomer(null);
     setSaleType("counter");
     setPaymentMethod("cash");
     setAmountPaid("0");
@@ -325,6 +352,21 @@ export default function CounterBilling() {
       amount,
       paymentMethod: receiveMethods[bill.id] || "cash",
     });
+  };
+  const chooseSavedCustomer = (savedCustomer: { key: string; name: string; phone: string; address: string; email: string }) => {
+    setSelectedCustomer({ key: savedCustomer.key, name: savedCustomer.name, phone: savedCustomer.phone });
+    setCustomer(current => ({
+      ...current,
+      name: savedCustomer.name,
+      phone: savedCustomer.phone,
+      address: savedCustomer.address,
+      email: savedCustomer.email,
+      deliveryDate: "",
+      quotationNumber: "",
+      workDescription: "",
+    }));
+    setCustomerSearch("");
+    toast.success("Customer details auto-fill ho gayi.");
   };
   const saveBill = () => {
     if (!lines.length) return toast.error("Bill mein kam se kam ek item add karein.");
@@ -559,12 +601,14 @@ export default function CounterBilling() {
       <div className="grid gap-6 xl:grid-cols-[1.25fr_0.75fr]">
         <div className="space-y-6">
           <Card><CardHeader><CardTitle>{isQuickSale ? "Quick Stock Sale" : "Customer Invoice Details"}</CardTitle></CardHeader><CardContent className="grid gap-3 md:grid-cols-2">
-            {!editingBillId && <div className="md:col-span-2 grid grid-cols-2 gap-2 rounded-lg bg-muted p-2"><Button type="button" variant={!isQuickSale ? "default" : "outline"} onClick={() => setIsQuickSale(false)}>Customer Invoice</Button><Button type="button" variant={isQuickSale ? "default" : "outline"} onClick={() => { setIsQuickSale(true); setCustomer({ name: "", phone: "", address: "", email: "", deliveryDate: "", quotationNumber: "", workDescription: "", notes: "" }); setSaleType("counter"); setAmountPaid(String(totalAmount)); }}>Quick Stock Sale</Button></div>}
+            {!editingBillId && <div className="md:col-span-2 grid grid-cols-2 gap-2 rounded-lg bg-muted p-2"><Button type="button" variant={!isQuickSale ? "default" : "outline"} onClick={() => setIsQuickSale(false)}>Customer Invoice</Button><Button type="button" variant={isQuickSale ? "default" : "outline"} onClick={() => { setIsQuickSale(true); setCustomer({ name: "", phone: "", address: "", email: "", deliveryDate: "", quotationNumber: "", workDescription: "", notes: "" }); setCustomerSearch(""); setSelectedCustomer(null); setSaleType("counter"); setAmountPaid(String(totalAmount)); }}>Quick Stock Sale</Button></div>}
             {isQuickSale ? <><div className="md:col-span-2 rounded-md border border-amber-200 bg-amber-50 p-3 text-sm text-amber-900">Customer details aur customer invoice ki zaroorat nahi. Product add karo, final rate bharo aur save karo — stock kam hoga aur profit report update hogi.</div><div><Label>Payment Method</Label><Select value={paymentMethod === "credit" ? "cash" : paymentMethod} onValueChange={value => setPaymentMethod(value as PaymentMethod)}><SelectTrigger><SelectValue /></SelectTrigger><SelectContent><SelectItem value="cash">Cash</SelectItem><SelectItem value="upi">UPI</SelectItem><SelectItem value="card">Card</SelectItem><SelectItem value="bank_transfer">Bank Transfer</SelectItem></SelectContent></Select></div></> : <>
               <div><Label>Bill Type</Label><Select value={saleType} onValueChange={value => setSaleType(value as SaleType)}><SelectTrigger><SelectValue /></SelectTrigger><SelectContent><SelectItem value="counter">Counter Sale</SelectItem><SelectItem value="repair">Repair Bill</SelectItem><SelectItem value="site_work">Site Work Bill</SelectItem></SelectContent></Select></div>
               <div><Label>Payment Method</Label><Select value={paymentMethod} onValueChange={value => setPaymentMethod(value as PaymentMethod)}><SelectTrigger><SelectValue /></SelectTrigger><SelectContent><SelectItem value="cash">Cash</SelectItem><SelectItem value="upi">UPI</SelectItem><SelectItem value="card">Card</SelectItem><SelectItem value="bank_transfer">Bank Transfer</SelectItem><SelectItem value="credit">Credit / Due</SelectItem></SelectContent></Select></div>
-              <div><Label>Customer Name</Label><Input placeholder="Walk-in customer ke liye blank rakhein" value={customer.name} onChange={event => setCustomer(current => ({ ...current, name: event.target.value }))} /></div>
-              <div><Label>Mobile Number</Label><Input inputMode="tel" value={customer.phone} onChange={event => setCustomer(current => ({ ...current, phone: event.target.value }))} /></div>
+              <div className="relative md:col-span-2"><Label>Saved Customer Search</Label><Input className="mt-1" placeholder="Mobile number ya customer/shop naam se search karein" value={customerSearch} onChange={event => setCustomerSearch(event.target.value)} /><p className="mt-1 text-xs text-muted-foreground">Customer select karte hi naam, mobile, address aur email automatic aa jayega.</p>{customerSearch.trim().length >= 2 && <div className="mt-2 max-h-64 overflow-y-auto rounded-md border bg-background shadow-sm">{customerLookup.isLoading && <p className="p-3 text-sm text-muted-foreground">Customer search ho rahe hain...</p>}{!customerLookup.isLoading && !customerLookup.data?.length && <p className="p-3 text-sm text-muted-foreground">Koi purana customer nahi mila. Naya customer details bharein.</p>}{customerLookup.data?.map(savedCustomer => <button key={savedCustomer.key} type="button" className="flex w-full items-start justify-between gap-3 border-b p-3 text-left last:border-b-0 hover:bg-muted" onClick={() => chooseSavedCustomer(savedCustomer)}><span className="min-w-0"><span className="block truncate font-medium">{savedCustomer.name || "Customer"}</span><span className="block truncate text-xs text-muted-foreground">{savedCustomer.phone || "No mobile"}{savedCustomer.address ? ` · ${savedCustomer.address}` : ""}</span><span className="mt-1 block text-xs text-muted-foreground">Last bill: {savedCustomer.lastBillNumber} · {new Date(savedCustomer.lastBillDate).toLocaleDateString("en-IN")}</span></span><span className={`shrink-0 text-sm font-semibold ${Number(savedCustomer.totalDue) > 0 ? "text-orange-700" : "text-emerald-700"}`}>{Number(savedCustomer.totalDue) > 0 ? `Due ${money(Number(savedCustomer.totalDue))}` : "Paid"}</span></button>)}</div>}</div>
+              {selectedCustomer && <div className="md:col-span-2 rounded-lg border border-blue-200 bg-blue-50 p-3"><div className="flex flex-wrap items-start justify-between gap-2"><div><p className="font-semibold text-blue-950">Selected customer: {selectedCustomer.name || selectedCustomer.phone}</p><p className="text-xs text-blue-800">Address ya mobile neeche edit kar sakte hain. Bill save hote hi latest details next search mein aa jayengi.</p></div><Button type="button" size="sm" variant="outline" onClick={() => { setSelectedCustomer(null); setCustomerSearch(""); }}>Change Customer</Button></div>{selectedCustomerHistory.isLoading && <p className="mt-3 text-sm text-blue-800">Customer history load ho rahi hai...</p>}{selectedCustomerHistory.data && <div className="mt-3 border-t border-blue-200 pt-3"><div className="flex flex-wrap items-center justify-between gap-2"><p className="text-sm font-semibold text-blue-950">Purane Bills: {selectedCustomerHistory.data.billCount}</p><p className={`text-sm font-bold ${Number(selectedCustomerHistory.data.totalDue) > 0 ? "text-orange-700" : "text-emerald-700"}`}>Total Due: {money(Number(selectedCustomerHistory.data.totalDue))}</p></div><div className="mt-2 grid gap-2">{selectedCustomerHistory.data.history.slice(0, 5).map(bill => <button key={bill.id} type="button" className="flex items-center justify-between rounded-md border border-blue-100 bg-white px-3 py-2 text-left text-sm hover:bg-blue-100/60" onClick={() => { setSelectedBillId(bill.id); setLastBill(null); }}><span><span className="font-medium">{bill.billNumber}</span><span className="ml-2 text-xs text-muted-foreground">{new Date(bill.createdAt).toLocaleDateString("en-IN")}</span></span><span className="font-medium">{money(Number(bill.totalAmount))}{Number(bill.balanceDue) > 0 ? <span className="ml-2 text-orange-700">Due {money(Number(bill.balanceDue))}</span> : null}</span></button>)}</div></div>}</div>}
+              <div><Label>Customer Name</Label><Input placeholder="Walk-in customer ke liye blank rakhein" value={customer.name} onChange={event => { setSelectedCustomer(null); setCustomer(current => ({ ...current, name: event.target.value })); }} /></div>
+              <div><Label>Mobile Number</Label><Input inputMode="tel" value={customer.phone} onChange={event => { setSelectedCustomer(null); setCustomer(current => ({ ...current, phone: event.target.value })); }} /></div>
               <div><Label>Customer Email</Label><Input type="email" placeholder="Optional" value={customer.email} onChange={event => setCustomer(current => ({ ...current, email: event.target.value }))} /></div>
               <div><Label>Delivery Date</Label><Input type="date" value={customer.deliveryDate} onChange={event => setCustomer(current => ({ ...current, deliveryDate: event.target.value }))} /></div>
               <div className="md:col-span-2"><Label>Full Site / Customer Address</Label><Textarea placeholder="House/shop no., area, city, pincode" value={customer.address} onChange={event => setCustomer(current => ({ ...current, address: event.target.value }))} /></div>
