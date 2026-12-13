@@ -1133,6 +1133,15 @@ commissionAmount += lineCommission;
           throw new TRPCError({ code: "BAD_REQUEST", message: error?.message || "Payment could not be saved." });
         }
       }),
+    customerLookup: adminProcedure
+      .input(z.object({ search: z.string().trim().min(2).max(100) }))
+      .query(({ input }) => db.findCounterCustomers(input.search)),
+    customerHistory: adminProcedure
+      .input(z.object({
+        phone: z.string().trim().max(20).optional(),
+        name: z.string().trim().max(255).optional(),
+      }))
+      .query(({ input }) => db.getCounterCustomerHistory(input)),
     recent: adminProcedure.input(z.object({ limit: z.number().int().min(1).max(100).default(30) })).query(({ input }) => db.getRecentCounterSales(input.limit)),
     getBill: adminProcedure.input(z.object({ billId: z.number().int().positive() })).query(({ input }) => db.getCounterSaleById(input.billId)),
     sendWhatsAppInvoice: adminProcedure
