@@ -592,6 +592,112 @@ export async function getRecentCounterSales(limit = 30) {
   return db.select().from(counterSales).orderBy(desc(counterSales.createdAt)).limit(limit);
 }
 
+type CounterCustomerLookup = {
+  key: string;
+  name: string;
+  phone: string;
+  address: string;
+  email: string;
+  billCount: number;
+  totalDue: number;
+  lastBillNumber: string;
+  lastBillDate: Date;
+};
+
+const counterCustomerPhoneKey = (phone: unknown) => {
+  const digits = String(phone || "").replace(/\D/g, "");
+  return digits.length > 10 ? digits.slice(-10) : digits;
+};
+
+const counterCustomerNameKey = (name: unknown) => String(name || "").trim().toLowerCase().replace(/\s+/g, " ");
+
+const isCustomerCounterBill = (sale: { customerName?: string | null; customerPhone?: string | null; notes?: string | null }) => {
+  const name = String(sale.customerName || "").trim();
+  const phone = String(sale.customerPhone || "").trim();
+  return Boolean(name || phone) && !String(sale.notes || "").startsWith("[quick-stock-sale]");
+};
+
+/**
+ * Builds a reusable Customer Book from existing counter invoices. The latest
+ * saved invoice supplies the customer's details, so no second customer table
+ * or migration is needed and older bills are available immediately.
+ */
+export async function findCounterCustomers(search: string): Promise<CounterCustomerLookup[]> {
+  const db = await getDb();
+  if (!db) return [];
+
+  const term = search.trim();
+  if (term.length < 2) return [];
+  const pattern = `%${term}%`;
+  const sales = await db.select().from(counterSales)
+    .where(or(like(counterSales.customerName, pattern), like(counterSales.customerPhone, pattern)))
+    .orderBy(desc(counterSales.createdAt))
+    .limit(500);
+
+  const customers = new Map<string, CounterCustomerLookup>();
+  for (const sale of sales) {
+    if (!isCustomerCounterBill(sale)) continue;
+    const phoneKey = counterCustomerPhoneKey(sale.customerPhone);
+    const nameKey = counterCustomerNameKey(sale.customerName);
+    const key = phoneKey ? `phone:${phoneKey}` : `name:${nameKey}`;
+    const current = customers.get(key);
+    const due = Number(sale.balanceDue || 0);
+
+    if (current) {
+      current.billCount += 1;
+      current.totalDue = roundCounterMoney(current.totalDue + (Number.isFinite(due) ? due : 0));
+      continue;
+    }
+
+    customers.set(key, {
+      key,
+      name: String(sale.customerName || "").trim(),
+      phone: String(sale.customerPhone || "").trim(),
+      address: String(sale.customerAddress || "").trim(),
+      email: String(sale.customerEmail || "").trim(),
+      billCount: 1,
+      totalDue: Number.isFinite(due) ? due : 0,
+      lastBillNumber: sale.billNumber,
+      lastBillDate: sale.createdAt,
+    });
+  }
+
+  return Array.from(customers.values());
+}
+
+export async function getCounterCustomerHistory(input: { phone?: string; name?: string }) {
+  const db = await getDb();
+  if (!db) return { history: [], totalDue: 0, billCount: 0 };
+
+  const phoneKey = counterCustomerPhoneKey(input.phone);
+  const name = String(input.name || "").trim();
+  if (!phoneKey && !name) return { history: [], totalDue: 0, billCount: 0 };
+
+  const sales = phoneKey
+    ? await db.select().from(counterSales)
+      .where(like(counterSales.customerPhone, `%${phoneKey}%`))
+      .orderBy(desc(counterSales.createdAt))
+      .limit(100)
+    : await db.select().from(counterSales)
+      .where(eq(counterSales.customerName, name))
+      .orderBy(desc(counterSales.createdAt))
+      .limit(100);
+
+  const history = sales.filter(sale => {
+    if (!isCustomerCounterBill(sale)) return false;
+    return phoneKey
+      ? counterCustomerPhoneKey(sale.customerPhone) === phoneKey
+      : counterCustomerNameKey(sale.customerName) === counterCustomerNameKey(name);
+  });
+  const totalDue = roundCounterMoney(history.reduce((sum, sale) => sum + Number(sale.balanceDue || 0), 0));
+
+  return {
+    history,
+    totalDue,
+    billCount: history.length,
+  };
+}
+
 /**
  * Customer invoices and internal quick stock sales use separate sequences.
  * Quick sales should never create gaps in the customer-facing CNT series.
