@@ -87,7 +87,7 @@ const updateReorderMutation =
 
   const selectedProductData = inventory?.find((i: any) => i.productId === selectedProduct);
   const totalStockPurchaseValue = inventory.reduce((total: number, item: any) => total + (Number(item.quantityInStock || 0) * Number(item.purchaseCost || 0)), 0);
-  const totalStockSellingValue = inventory.reduce((total: number, item: any) => total + (Number(item.quantityInStock || 0) * Number(item.counterPrice ?? item.basePrice ?? 0)), 0);
+  const totalStockWholesaleValue = inventory.reduce((total: number, item: any) => total + (Number(item.quantityInStock || 0) * Number(item.wholesalePrice || 0)), 0);
   const money = (amount: number) => `₹${amount.toLocaleString("en-IN", { maximumFractionDigits: 2 })}`;
 
   return (
@@ -127,9 +127,9 @@ const updateReorderMutation =
             </Card>
             <Card className="border-emerald-200 bg-emerald-50">
               <CardContent className="p-4">
-                <p className="text-sm text-emerald-700 font-medium">Selling Value</p>
-                <p className="text-2xl font-bold text-emerald-700">{money(totalStockSellingValue)}</p>
-                <p className="mt-1 text-xs text-muted-foreground">Counter rate × stock</p>
+                <p className="text-sm text-emerald-700 font-medium">Wholesale Selling Value</p>
+                <p className="text-2xl font-bold text-emerald-700">{money(totalStockWholesaleValue)}</p>
+                <p className="mt-1 text-xs text-muted-foreground">Wholesale rate × stock</p>
               </CardContent>
             </Card>
           </div>
@@ -219,8 +219,8 @@ const updateReorderMutation =
                       <p className="text-lg font-bold text-blue-700">{money(Number(selectedProductData.quantityInStock || 0) * Number(selectedProductData.purchaseCost || 0))}</p>
                     </div>
                     <div>
-                      <p className="text-muted-foreground">Selling Value</p>
-                      <p className="text-lg font-bold text-emerald-700">{money(Number(selectedProductData.quantityInStock || 0) * Number(selectedProductData.counterPrice ?? selectedProductData.basePrice ?? 0))}</p>
+                      <p className="text-muted-foreground">Wholesale Selling Value</p>
+                      <p className="text-lg font-bold text-emerald-700">{money(Number(selectedProductData.quantityInStock || 0) * Number(selectedProductData.wholesalePrice || 0))}</p>
                     </div>
                     <div>
                       <p className="text-muted-foreground">Reorder Level</p>
