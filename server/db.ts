@@ -2437,6 +2437,7 @@ export async function getAllInventoryWithStatus() {
     purchaseCost: products.purchaseCost,
     basePrice: products.basePrice,
     counterPrice: products.counterPrice,
+    wholesalePrice: products.wholesalePrice,
     quantityInStock: inventory.quantityInStock,
     minimumOrderQuantity: inventory.minimumOrderQuantity,
     reorderLevel: inventory.reorderLevel,
