@@ -164,6 +164,7 @@ async function ensureCounterBillingTables(): Promise<void> {
 
     const counterBillingColumns = [
       { table: "counter_sales", name: "customerEmail", definition: "VARCHAR(255) NULL" },
+      { table: "counter_sales", name: "workDescription", definition: "TEXT NULL" },
       { table: "counter_sales", name: "deliveryDate", definition: "VARCHAR(10) NULL" },
       { table: "counter_sales", name: "quotationNumber", definition: "VARCHAR(100) NULL" },
       { table: "counter_sale_items", name: "unit", definition: "VARCHAR(20) NOT NULL DEFAULT 'piece'" },
@@ -177,6 +178,12 @@ async function ensureCounterBillingTables(): Promise<void> {
         if (error?.code !== "ER_DUP_FIELDNAME" && error?.errno !== 1060) throw error;
       }
     }
+
+    // Older databases were created before Site Work bills existed. Keep the
+    // existing data, but allow the new site_work value before a bill is saved.
+    await connection.execute(
+      "ALTER TABLE `counter_sales` MODIFY COLUMN `saleType` ENUM('counter', 'repair', 'site_work') NOT NULL DEFAULT 'counter'",
+    );
 
     await connection.execute(`UPDATE \`counter_sales\`
       SET \`billNumber\` = CONCAT('QCK-', LPAD(\`id\`, 4, '0'))
