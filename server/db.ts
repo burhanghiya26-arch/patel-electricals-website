@@ -709,9 +709,13 @@ export async function getNextCounterBillNumber(isQuickSale = false) {
     const rows = await db.select({ latestId: sql<number>`COALESCE(MAX(${counterSales.id}), 0)` }).from(counterSales);
     return `QCK-${String(Number(rows[0]?.latestId || 0) + 1).padStart(4, "0")}`;
   }
-  const rows = await db.select({ invoiceCount: sql<number>`COUNT(*)` }).from(counterSales)
-    .where(sql`${counterSales.billNumber} LIKE 'CNT-%' AND (${counterSales.notes} IS NULL OR ${counterSales.notes} NOT LIKE '[quick-stock-sale]%')`);
-  return `CNT-${String(Number(rows[0]?.invoiceCount || 0) + 1).padStart(4, "0")}`;
+  // Counting rows can reuse a number after an old bill is deleted. Read the
+  // largest existing CNT suffix instead, so the unique billNumber never
+  // collides with an older invoice.
+  const rows = await db.select({
+    latestNumber: sql<number>`COALESCE(MAX(CAST(SUBSTRING_INDEX(${counterSales.billNumber}, '-', -1) AS UNSIGNED)), 0)`,
+  }).from(counterSales).where(sql`${counterSales.billNumber} LIKE 'CNT-%'`);
+  return `CNT-${String(Number(rows[0]?.latestNumber || 0) + 1).padStart(4, "0")}`;
 }
 
 /** Counter/repair/site bills where the customer still has money due. */
