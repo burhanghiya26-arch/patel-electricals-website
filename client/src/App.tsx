@@ -35,14 +35,14 @@ import Categories from "./pages/Categories";
 import SalesmanOrderBooking from "./pages/SalesmanOrderBooking";
 import AdminSalesmen from "./pages/AdminSalesmen";
 import ProfitDashboard from "./pages/ProfitDashboard";
-import { CounterBilling } from "./pages/CounterBilling";
+import CounterBilling from "./pages/CounterBilling";
 import PrivacyPolicy from "./pages/PrivacyPolicy";
 import WholesaleOrder from "./pages/WholesaleOrder";
 import AdminWholesaleCatalogue from "./pages/AdminWholesaleCatalogue";
 
 function Router() {
   return (
-      <Switch>
+    <Switch>
       <Route path="/" component={Home} />
       <Route path="/products" component={ProductCatalog} />
       <Route path="/categories" component={Categories} />
