@@ -558,21 +558,27 @@ const roundCounterMoney = (amount: number) => Math.round((amount + Number.EPSILO
 export async function getCounterBillingProducts() {
   const db = await getDb();
   if (!db) return [];
-  return db.select({
+  const rows = await db.select({
     id: products.id,
     name: products.name,
     partNumber: products.partNumber,
     basePrice: products.basePrice,
     counterPrice: products.counterPrice,
+    wholesalePrice: products.wholesalePrice,
     defaultUnit: products.defaultUnit,
     purchaseCost: products.purchaseCost,
     imageUrl: products.imageUrl,
+    productImages: products.productImages,
     quantityInStock: inventory.quantityInStock,
   }).from(products)
     .leftJoin(inventory, eq(products.id, inventory.productId))
     .where(eq(products.isActive, true))
     .orderBy(asc(products.name))
     .limit(500);
+  return rows.map(row => ({
+    ...row,
+    images: getCatalogueImageUrls(row.imageUrl, row.productImages),
+  }));
 }
 
 export async function getCounterSaleById(counterSaleId: number) {
